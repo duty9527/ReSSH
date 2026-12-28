@@ -1,0 +1,12 @@
+{
+  "name": "SSH Continue",
+  "identifier": "io.sshcontinue.app",
+  "version": "0.1.0",
+  "main": "./cmd/ssh-continue",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}

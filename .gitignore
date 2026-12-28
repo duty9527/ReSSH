@@ -1,0 +1,8 @@
+.mygo/
+build/
+dist/
+bin/
+*.app
+*.dmg
+*.exe
+.DS_Store
