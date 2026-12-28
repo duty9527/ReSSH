@@ -139,3 +139,52 @@ func TestManagerLifecycle(t *testing.T) {
 		}
 	}
 }
+
+type adhocControlLoader struct {
+	controlPath string
+}
+
+func (l *adhocControlLoader) LoadHosts() ([]HostEntry, error) { return nil, nil }
+
+func (l *adhocControlLoader) Resolve(alias string) (HostEntry, error) {
+	return HostEntry{
+		Alias:         alias,
+		HostName:      "192.168.65.139",
+		User:          "gpu",
+		Port:          22,
+		ControlMaster: "auto",
+		ControlPath:   l.controlPath,
+		Source:        "adhoc",
+	}, nil
+}
+
+type captureBackend struct {
+	fakeBackend
+	lastConnected HostEntry
+}
+
+func (b *captureBackend) Connect(ctx context.Context, host HostEntry, prompter AuthPrompter, creds CredStore) error {
+	b.lastConnected = host
+	return b.fakeBackend.Connect(ctx, host, prompter, creds)
+}
+
+func TestAdhocInheritsResolvedControlPath(t *testing.T) {
+	wantCP := "/tmp/controlmasters/gpu@192.168.65.139:22"
+	loader := &adhocControlLoader{controlPath: wantCP}
+	backend := &captureBackend{}
+	mgr := NewManager(loader, backend, nil, nil)
+
+	entry, err := mgr.AddAdhoc("gpu@192.168.65.139")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.ControlPath != wantCP || entry.Source != "adhoc" {
+		t.Fatalf("AddAdhoc did not inherit ControlPath: %+v", entry)
+	}
+	if err := mgr.Connect(context.Background(), entry.Alias); err != nil {
+		t.Fatal(err)
+	}
+	if backend.lastConnected.ControlPath != wantCP {
+		t.Fatalf("Connect passed ControlPath=%q, want %q", backend.lastConnected.ControlPath, wantCP)
+	}
+}

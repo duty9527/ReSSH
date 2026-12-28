@@ -174,11 +174,14 @@ func (m *Manager) RefreshStatuses(ctx context.Context) {
 }
 
 // AddAdhoc parses a target spec like "user@host:2222" or "host" and adds it to the list.
+// When a HostLoader is present, it also inherits ~/.ssh/config defaults (e.g. Host * ControlPath)
+// so external CLI `ssh` commands reuse the exact same ControlMaster socket.
 func (m *Manager) AddAdhoc(spec string) (HostEntry, error) {
 	entry, err := ParseAdhocSpec(spec)
 	if err != nil {
 		return HostEntry{}, err
 	}
+	entry = m.resolveHost(entry)
 	m.mu.Lock()
 	exists := false
 	for i, h := range m.adhocHosts {
@@ -229,11 +232,7 @@ func (m *Manager) Connect(ctx context.Context, alias string) error {
 	if !ok {
 		return fmt.Errorf("unknown host: %s", alias)
 	}
-	if host.Source == "ssh_config" && m.loader != nil {
-		if resolved, err := m.loader.Resolve(alias); err == nil {
-			host = resolved
-		}
-	}
+	host = m.resolveHost(host)
 
 	m.mu.Lock()
 	if prevCancel, exists := m.cancels[alias]; exists {
@@ -321,10 +320,8 @@ func (m *Manager) Disconnect(ctx context.Context, alias string) error {
 	host, ok := m.findHost(alias)
 	if !ok {
 		host = HostEntry{Alias: alias}
-	} else if host.Source == "ssh_config" && m.loader != nil {
-		if resolved, err := m.loader.Resolve(alias); err == nil {
-			host = resolved
-		}
+	} else {
+		host = m.resolveHost(host)
 	}
 
 	var err error
@@ -466,6 +463,42 @@ func (m *Manager) allHosts() []HostEntry {
 	out = append(out, m.configHosts...)
 	out = append(out, m.adhocHosts...)
 	return out
+}
+
+func (m *Manager) resolveHost(h HostEntry) HostEntry {
+	if m.loader == nil {
+		return h
+	}
+	resolved, err := m.loader.Resolve(h.Alias)
+	if err != nil {
+		return h
+	}
+	if h.Source == "adhoc" {
+		resolved.Alias = h.Alias
+		resolved.Source = "adhoc"
+		if h.HostName != "" {
+			resolved.HostName = h.HostName
+		}
+		if h.User != "" {
+			resolved.User = h.User
+		}
+		if hasExplicitAliasPort(h.Alias) || resolved.Port <= 0 {
+			resolved.Port = h.EffectivePort()
+		}
+	}
+	return resolved
+}
+
+func hasExplicitAliasPort(alias string) bool {
+	s := strings.TrimSpace(alias)
+	if idx := strings.LastIndex(s, "@"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if strings.HasPrefix(s, "[") {
+		end := strings.Index(s, "]")
+		return end >= 0 && end+1 < len(s) && s[end+1] == ':'
+	}
+	return strings.Count(s, ":") == 1
 }
 
 func (m *Manager) findHost(alias string) (HostEntry, bool) {

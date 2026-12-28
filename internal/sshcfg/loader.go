@@ -87,7 +87,8 @@ func (l *Loader) LoadHosts() ([]core.HostEntry, error) {
 }
 
 // Resolve resolves the full effective HostEntry for alias.
-// On macOS/Linux with the default config, it optionally enriches settings via `ssh -G <alias>`
+// Supports both ~/.ssh/config aliases and ad-hoc specs like "user@host" or "user@host:2222".
+// On macOS/Linux with the default config, it optionally enriches settings via `ssh -G`
 // while safely falling back to pure-Go parsing.
 func (l *Loader) Resolve(alias string) (core.HostEntry, error) {
 	alias = strings.TrimSpace(alias)
@@ -99,14 +100,56 @@ func (l *Loader) Resolve(alias string) (core.HostEntry, error) {
 		return core.HostEntry{}, err
 	}
 
+	if isAdhocAlias(alias) {
+		if parsed, parseErr := core.ParseAdhocSpec(alias); parseErr == nil {
+			explicitPort := hasExplicitSpecPort(alias)
+			entry := resolveFromBlocks(blocks, parsed.HostName, true)
+			entry.Alias = parsed.Alias
+			entry.Source = "adhoc"
+			if entry.HostName == "" || entry.HostName == parsed.HostName {
+				entry.HostName = parsed.HostName
+			}
+			if parsed.User != "" {
+				entry.User = parsed.User
+			}
+			if explicitPort {
+				entry.Port = parsed.Port
+			}
+
+			if l.shouldUseSSHG(parsed.HostName) {
+				if enriched, ok := l.enrichWithSSHG(parsed.Alias, parsed.HostName, parsed.User, parsed.Port, explicitPort, "adhoc", home, entry); ok {
+					return enriched, nil
+				}
+			}
+			return entry, nil
+		}
+	}
+
 	entry := resolveFromBlocks(blocks, alias, true)
 
 	if l.shouldUseSSHG(alias) {
-		if enriched, ok := l.enrichWithSSHG(alias, home, entry); ok {
+		if enriched, ok := l.enrichWithSSHG(alias, alias, "", 0, false, "ssh_config", home, entry); ok {
 			return enriched, nil
 		}
 	}
 	return entry, nil
+}
+
+func isAdhocAlias(raw string) bool {
+	return strings.ContainsAny(raw, "@:") || strings.HasPrefix(raw, "ssh://")
+}
+
+func hasExplicitSpecPort(raw string) bool {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "ssh://")
+	if idx := strings.LastIndex(s, "@"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if strings.HasPrefix(s, "[") {
+		end := strings.Index(s, "]")
+		return end >= 0 && end+1 < len(s) && s[end+1] == ':'
+	}
+	return strings.Count(s, ":") == 1
 }
 
 func (l *Loader) shouldUseSSHG(alias string) bool {
@@ -133,7 +176,16 @@ var defaultOpenSSHIdentityFiles = map[string]struct{}{
 	"~/.ssh/id_mldsa44_ed25519": {},
 }
 
-func (l *Loader) enrichWithSSHG(alias, home string, fallback core.HostEntry) (core.HostEntry, bool) {
+func (l *Loader) enrichWithSSHG(
+	alias string,
+	target string,
+	explicitUser string,
+	explicitPortNum int,
+	explicitPort bool,
+	source string,
+	home string,
+	fallback core.HostEntry,
+) (core.HostEntry, bool) {
 	bin := l.sshBinary
 	if bin == "" {
 		bin = "ssh"
@@ -146,7 +198,19 @@ func (l *Loader) enrichWithSSHG(alias, home string, fallback core.HostEntry) (co
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, bin, "-G", "--", alias)
+	args := []string{"-G"}
+	if explicitUser != "" {
+		if strings.HasPrefix(explicitUser, "-") || strings.ContainsAny(explicitUser, " \t\r\n\x00") {
+			return fallback, false
+		}
+		args = append(args, "-l", explicitUser)
+	}
+	if explicitPort && explicitPortNum > 0 {
+		args = append(args, "-p", strconv.Itoa(explicitPortNum))
+	}
+	args = append(args, "--", target)
+
+	cmd := exec.CommandContext(ctx, bin, args...)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -237,13 +301,23 @@ func (l *Loader) enrichWithSSHG(alias, home string, fallback core.HostEntry) (co
 	}
 
 	if out.HostName == "" {
-		out.HostName = alias
+		out.HostName = target
+	}
+	if explicitUser != "" {
+		out.User = explicitUser
+	}
+	if explicitPort && explicitPortNum > 0 {
+		out.Port = explicitPortNum
 	}
 	if out.Port <= 0 {
 		out.Port = 22
 	}
 	out.Alias = alias
-	out.Source = "ssh_config"
+	if source != "" {
+		out.Source = source
+	} else {
+		out.Source = "ssh_config"
+	}
 	return out, true
 }
 

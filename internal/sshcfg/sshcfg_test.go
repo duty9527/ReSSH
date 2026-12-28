@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -330,5 +331,90 @@ func TestWildcardSingleCharQuestionMark(t *testing.T) {
 	}
 	if matchHostPatterns([]string{"!node-9"}, "node-2") {
 		t.Fatal("negation alone without positive pattern must not match")
+	}
+}
+
+func TestResolveAdhocInheritsHostStarControlPath(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	cfgPath := filepath.Join(t.TempDir(), "config")
+	writeTestFile(t, cfgPath, `
+Host *
+    ControlMaster auto
+    ControlPersist 8h
+    ControlPath ~/.ssh/controlmasters/%r@%h:%p
+`)
+
+	loader := NewLoader(cfgPath)
+	got, err := loader.Resolve("gpu@192.168.65.139")
+	if err != nil {
+		t.Fatalf("Resolve(adhoc) error: %v", err)
+	}
+	if got.Source != "adhoc" || got.User != "gpu" || got.HostName != "192.168.65.139" || got.Port != 22 {
+		t.Fatalf("unexpected adhoc identity: %+v", got)
+	}
+	wantCP := filepath.Join(tmpHome, ".ssh", "controlmasters", "%r@%h:%p")
+	if got.ControlPath != wantCP {
+		t.Fatalf("ControlPath = %q, want %q", got.ControlPath, wantCP)
+	}
+
+	gotPort, err := loader.Resolve("gpu@192.168.65.139:2222")
+	if err != nil {
+		t.Fatalf("Resolve(adhoc:2222) error: %v", err)
+	}
+	if gotPort.Port != 2222 || gotPort.ControlPath != wantCP {
+		t.Fatalf("unexpected adhoc:2222 resolution: %+v", gotPort)
+	}
+}
+
+func TestResolveAdhocSSHGPassesUserAndPort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ssh -G enrichment only runs on Unix platforms")
+	}
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	cfgPath := DefaultConfigPath()
+	writeTestFile(t, cfgPath, `
+Host *
+    ControlMaster auto
+    ControlPath ~/.ssh/controlmasters/%r@%h:%p
+`)
+
+	argsLog := filepath.Join(t.TempDir(), "args.txt")
+	fakeSSH := filepath.Join(t.TempDir(), "fake-ssh")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > \"" + argsLog + "\"\n" +
+		"echo 'hostname 192.168.65.139'\n" +
+		"echo 'user gpu'\n" +
+		"echo 'port 2222'\n" +
+		"echo 'controlmaster auto'\n" +
+		"echo 'controlpath " + filepath.Join(tmpHome, ".ssh", "controlmasters", "gpu@192.168.65.139:2222") + "'\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-ssh: %v", err)
+	}
+
+	loader := NewLoader("")
+	loader.sshBinary = fakeSSH
+	got, err := loader.Resolve("gpu@192.168.65.139:2222")
+	if err != nil {
+		t.Fatalf("Resolve() error: %v", err)
+	}
+	wantCP := filepath.Join(tmpHome, ".ssh", "controlmasters", "gpu@192.168.65.139:2222")
+	if got.ControlPath != wantCP {
+		t.Fatalf("ControlPath = %q, want %q", got.ControlPath, wantCP)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read args log: %v", err)
+	}
+	gotArgs := strings.ReplaceAll(strings.TrimSpace(string(rawArgs)), "\n", " ")
+	wantArgs := "-G -l gpu -p 2222 -- 192.168.65.139"
+	if gotArgs != wantArgs {
+		t.Fatalf("ssh -G args = %q, want %q", gotArgs, wantArgs)
 	}
 }
