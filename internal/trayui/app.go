@@ -18,8 +18,8 @@ import (
 
 const (
 	defaultAppName       = "SSH Continue"
-	defaultPopoverWidth  = 380
-	defaultPopoverHeight = 480
+	defaultPopoverWidth  = 360
+	defaultPopoverHeight = 464
 )
 
 // Config configures the system tray / menu bar UI controller without coupling to concrete backends.
@@ -272,7 +272,9 @@ func (a *App) onReady() {
 		Height:            defaultPopoverHeight,
 		Hidden:            true,
 		Frameless:         true,
-		CornerRadius:      12,
+		Transparent:       true,
+		Vibrancy:          mygo.VibrancyPopover,
+		CornerRadius:      14,
 		DisableResize:     true,
 		DisableMinimize:   true,
 		DisableMaximize:   true,

@@ -214,10 +214,10 @@ func TestHostListRenderingAndSearchFiltering(t *testing.T) {
 	if !tt.HasExactText("1") {
 		t.Fatalf("expected connected count badge 1, texts: %q", tt.Texts())
 	}
-	if !tt.HasText("prod-web") || !tt.HasText("deploy@10.0.1.10:22") || !tt.HasText("已连接") {
+	if !tt.HasText("已连") || !tt.HasText("prod-web") || !tt.HasText("deploy@10.0.1.10:22") {
 		t.Fatalf("missing prod-web row details, texts: %q", tt.Texts())
 	}
-	if !tt.HasText("staging-db") || !tt.HasText("postgres@10.0.2.20:2222") || !tt.HasText("已断开") {
+	if !tt.HasText("主机") || !tt.HasText("staging-db") || !tt.HasText("postgres@10.0.2.20:2222") {
 		t.Fatalf("missing staging-db row details, texts: %q", tt.Texts())
 	}
 
@@ -277,15 +277,15 @@ func TestConnectDisconnectAndSecondaryActions(t *testing.T) {
 	tt := ui.NewTester(app.View, defaultPopoverWidth, defaultPopoverHeight)
 	defer tt.Close()
 
-	// Saved credential exposes "清凭据"
-	if !tt.HasText("清凭据") {
-		t.Fatalf("expected 清凭据 button when saved creds exist, texts: %q", tt.Texts())
-	}
+	// Saved credential exposes icon button labeled "清凭据"
 	if err := tt.Click("清凭据"); err != nil {
 		t.Fatal(err)
 	}
-	if creds.Has("bastion", core.CredPassword) || tt.HasText("清凭据") {
-		t.Fatalf("expected saved credential cleared and 清凭据 hidden, texts: %q", tt.Texts())
+	if creds.Has("bastion", core.CredPassword) {
+		t.Fatalf("expected saved credential cleared")
+	}
+	if err := tt.Click("清凭据"); err == nil {
+		t.Fatalf("expected 清凭据 action hidden after clearing credentials")
 	}
 
 	// Click "终端"
@@ -298,20 +298,20 @@ func TestConnectDisconnectAndSecondaryActions(t *testing.T) {
 		return len(openedTerms) == 1 && openedTerms[0] == "bastion"
 	})
 
-	// Click "连接" -> transitions to connected
+	// Toggle switch "连接" -> transitions to connected ("已连" group + count 1)
 	if err := tt.Click("连接"); err != nil {
 		t.Fatal(err)
 	}
 	waitForUI(t, tt, func() bool {
-		return tt.HasText("已连接") && tt.HasText("断开") && tt.HasExactText("1")
+		return tt.HasText("已连") && tt.HasExactText("1")
 	})
 
-	// Click "断开" -> transitions back to disconnected
+	// Toggle switch "断开" -> transitions back to disconnected (count 0)
 	if err := tt.Click("断开"); err != nil {
 		t.Fatal(err)
 	}
 	waitForUI(t, tt, func() bool {
-		return tt.HasText("已断开") && tt.HasText("连接") && tt.HasExactText("0")
+		return tt.HasText("主机") && tt.HasExactText("0")
 	})
 
 	// Simulate SSO browser auth URL during connection
@@ -342,7 +342,7 @@ func TestConnectDisconnectAndSecondaryActions(t *testing.T) {
 	}
 	close(ssoGate)
 	waitForUI(t, tt, func() bool {
-		return tt.HasText("已连接")
+		return tt.HasText("已连") && tt.HasExactText("1")
 	})
 
 	assertCleanReactivity(t, tt)
@@ -387,7 +387,7 @@ func TestAdhocHostCreationAndRemoval(t *testing.T) {
 	}
 
 	waitForUI(t, tt, func() bool {
-		return tt.HasText("ops@192.168.50.9:2222") && tt.HasText("已连接") && tt.HasText("移除")
+		return tt.HasText("ops@192.168.50.9:2222") && tt.HasText("已连") && tt.HasExactText("1")
 	})
 
 	// Remove ad-hoc host
@@ -466,7 +466,7 @@ func TestInteractiveAuthPromptSubmitAndCancel(t *testing.T) {
 	}
 
 	waitForUI(t, tt, func() bool {
-		return tt.HasText("已连接")
+		return tt.HasText("已连") && tt.HasExactText("1")
 	})
 	if !gotResp.Approved || gotResp.Value != "MySup3rSecret!" || !gotResp.Remember {
 		t.Fatalf("unexpected auth response: %+v", gotResp)
@@ -479,7 +479,7 @@ func TestInteractiveAuthPromptSubmitAndCancel(t *testing.T) {
 	if err := tt.Click("断开"); err != nil {
 		t.Fatal(err)
 	}
-	waitForUI(t, tt, func() bool { return tt.HasText("已断开") })
+	waitForUI(t, tt, func() bool { return tt.HasExactText("0") })
 
 	// 2. Test prompt cancel via Escape key
 	type promptOutcome struct {
@@ -704,8 +704,11 @@ func TestSettingsTOTPAndPS7(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForUI(t, tt, func() bool {
-		return tt.HasText("已断开") && tt.HasText("清凭据")
+		return tt.HasExactText("0") && tt.HasText("corp-jump")
 	})
+	if err := tt.Click("清凭据"); err != nil {
+		t.Fatalf("expected 清凭据 available for saved TOTP secret: %v", err)
+	}
 
 	assertCleanReactivity(t, tt)
 }
