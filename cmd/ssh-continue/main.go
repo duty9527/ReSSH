@@ -133,6 +133,7 @@ func setupRuntime(opts runtimeOptions) (*appRuntime, error) {
 		AppName:        "SSH Continue",
 		Manager:        mgr,
 		OpenTerminal:   platform.OpenInTerminal,
+		AIRuleSnippet:  ipc.AIRuleSnippet,
 		PS7ShimSnippet: ipc.PS7ShimSnippet,
 		InstallPS7Shim: func() (string, error) {
 			target := profileOverride

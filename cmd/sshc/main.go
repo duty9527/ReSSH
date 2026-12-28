@@ -70,6 +70,16 @@ func run(
 		return runPS7Install(rest[1:], true, stdout, stderr)
 	case "ps7-uninstall":
 		return runPS7Install(rest[1:], false, stdout, stderr)
+	case "ai-rule":
+		_, _ = io.WriteString(stdout, ipc.AIRuleSnippet())
+		return 0
+	case "ai-skill":
+		_, _ = io.WriteString(stdout, ipc.AISkillContent())
+		return 0
+	case "ai-install":
+		return runAISkill(rest[1:], true, stdout, stderr)
+	case "ai-uninstall":
+		return runAISkill(rest[1:], false, stdout, stderr)
 	case "exec":
 		return runExec(ctx, endpoint, rest[1:], stdin, stdout, stderr)
 	default:
@@ -87,6 +97,10 @@ func printUsage(w io.Writer) {
   sshc ps7-shim
   sshc ps7-install [--profile <path>]
   sshc ps7-uninstall [--profile <path>]
+  sshc ai-rule
+  sshc ai-skill
+  sshc ai-install [--dry-run] [--dir <path>]
+  sshc ai-uninstall [--dir <path>]
 `)
 }
 
@@ -391,5 +405,56 @@ func runPS7Install(args []string, install bool, stdout, stderr io.Writer) int {
 		}
 	}
 	fmt.Fprintln(stdout, profilePath)
+	return 0
+}
+
+func runAISkill(args []string, install bool, stdout, stderr io.Writer) int {
+	var dirs []string
+	dryRun := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--dry-run":
+			if !install {
+				fmt.Fprintln(stderr, "sshc: --dry-run is only valid with ai-install")
+				return 2
+			}
+			dryRun = true
+		case "--dir":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "sshc: --dir requires a path")
+				return 2
+			}
+			dirs = append(dirs, args[i+1])
+			i++
+		default:
+			if strings.HasPrefix(args[i], "--dir=") {
+				dirs = append(dirs, strings.TrimPrefix(args[i], "--dir="))
+			} else {
+				fmt.Fprintf(stderr, "sshc: unknown flag %q\n", args[i])
+				return 2
+			}
+		}
+	}
+
+	var (
+		paths []string
+		err   error
+	)
+	if install {
+		paths, err = ipc.InstallAISkill(dirs, dryRun)
+		if err != nil {
+			fmt.Fprintf(stderr, "sshc ai-install: %v\n", err)
+			return 1
+		}
+	} else {
+		paths, err = ipc.UninstallAISkill(dirs)
+		if err != nil {
+			fmt.Fprintf(stderr, "sshc ai-uninstall: %v\n", err)
+			return 1
+		}
+	}
+	for _, p := range paths {
+		fmt.Fprintln(stdout, p)
+	}
 	return 0
 }

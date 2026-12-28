@@ -79,7 +79,26 @@ sshc cp ./release.tar.gz prod-web:/tmp/release.tar.gz
 sshc cp prod-web:/var/log/app.log ./app.log
 ```
 
-### PowerShell 7 透明 `ssh` 包装（可选）
+### 给 AI 配置 Windows 复用规则（推荐）
+
+AI Coding Agent 在 Windows 上执行 PowerShell 7 命令时常带有 `-NoProfile`（不会加载 `$PROFILE`），推荐直接让 AI 使用独立命令 `sshc`：
+
+```powershell
+# 打印精简版 AI 规则（可粘贴到 AGENTS.md / GEMINI.md / CLAUDE.md / Cursor Rules）
+sshc ai-rule
+
+# 打印或一键安装标准 AgentSkill（SKILL.md）到本机已检测到的 Agent Skills 目录
+sshc ai-skill
+sshc ai-install --dry-run
+sshc ai-install
+
+# 卸载已安装的 Skill
+sshc ai-uninstall
+```
+
+也可以在 Windows 托盘面板「设置 -> AI 规则」中点击「复制规则」一键复制；仓库内的 [skills/ssh-continue/SKILL.md](skills/ssh-continue/SKILL.md) 提供了完整 Skill 定义。
+
+### PowerShell 7 透明 `ssh` 包装（可选，适合人工交互终端）
 
 可在托盘面板「设置 -> PS7」中点击「安装脚本」（或「复制脚本」），也可通过命令行一键写入或卸载 PowerShell 7 `$PROFILE`：
 

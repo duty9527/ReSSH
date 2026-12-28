@@ -256,4 +256,38 @@ func TestCLIEndToEnd(t *testing.T) {
 	if strings.Contains(string(profData2), "# >>> ssh-continue >>>") {
 		t.Fatalf("profile still contains shim after uninstall")
 	}
+
+	// ai-rule, ai-skill, ai-install, ai-uninstall
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"ai-rule"}, env, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(out.String(), "sshc exec") {
+		t.Fatalf("ai-rule failed: code=%d out=%q", code, out.String())
+	}
+	out.Reset()
+	if code := run(ctx, []string{"ai-skill"}, env, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(out.String(), "name: ssh-continue") {
+		t.Fatalf("ai-skill failed: code=%d out=%q", code, out.String())
+	}
+	skillRoot := filepath.Join(tmpDir, "skills")
+	out.Reset()
+	if code := run(ctx, []string{"ai-install", "--dry-run", "--dir", skillRoot}, env, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("ai-install --dry-run failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	skillPath := filepath.Join(skillRoot, "ssh-continue", "SKILL.md")
+	if _, err := os.Stat(skillPath); !os.IsNotExist(err) {
+		t.Fatalf("ai-install --dry-run unexpectedly created %s", skillPath)
+	}
+	out.Reset()
+	if code := run(ctx, []string{"ai-install", "--dir=" + skillRoot}, env, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("ai-install failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(skillPath); err != nil {
+		t.Fatalf("ai-install did not create %s: %v", skillPath, err)
+	}
+	out.Reset()
+	if code := run(ctx, []string{"ai-uninstall", "--dir", skillRoot}, env, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("ai-uninstall failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(skillPath); !os.IsNotExist(err) {
+		t.Fatalf("ai-uninstall did not remove %s", skillPath)
+	}
 }

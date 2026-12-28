@@ -824,15 +824,25 @@ func (a *App) renderSettingsView(
 		})
 	})
 
-	// PowerShell 7 section inside frosted group card.
-	ui.Row().Style(groupCardStyle, s.Direction(s.Horizontal), s.Padding(10, 12), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-		ui.Text("PS7").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPrimary))
-		ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6)).Children(func() {
-			actionButton("复制脚本", s.Of(secondaryActionBtnStyle, s.Height(28), s.Padding(0, 10)), func() {
-				a.copyText(c, a.ps7Snippet())
-				settingsMsgSig.Set("已复制")
+	// Windows-only AI rule & PowerShell 7 integration cards (macOS uses native OpenSSH ControlMaster directly).
+	if isWin {
+		ui.Row().Style(groupCardStyle, s.Direction(s.Horizontal), s.Padding(10, 12), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+			ui.Text("AI 规则").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPrimary))
+			actionButton("复制规则", s.Of(secondaryActionBtnStyle, s.Height(28), s.Padding(0, 10)), func() {
+				if snippet := a.aiRuleSnippet(); snippet != "" {
+					a.copyText(c, snippet)
+					settingsMsgSig.Set("已复制")
+				}
 			})
-			if isWin {
+		})
+
+		ui.Row().Style(groupCardStyle, s.Direction(s.Horizontal), s.Padding(10, 12), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+			ui.Text("PS7").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPrimary))
+			ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6)).Children(func() {
+				actionButton("复制脚本", s.Of(secondaryActionBtnStyle, s.Height(28), s.Padding(0, 10)), func() {
+					a.copyText(c, a.ps7Snippet())
+					settingsMsgSig.Set("已复制")
+				})
 				actionButton("安装脚本", s.Of(secondaryActionBtnStyle, s.Height(28), s.Padding(0, 10)), func() {
 					if _, err := a.installPS7(); err != nil {
 						settingsMsgSig.Set(err.Error())
@@ -840,9 +850,9 @@ func (a *App) renderSettingsView(
 					}
 					settingsMsgSig.Set("已安装")
 				})
-			}
+			})
 		})
-	})
+	}
 
 	ui.Show(func() bool {
 		return settingsMsgSig.Get() != ""

@@ -27,6 +27,7 @@ type Config struct {
 	AppName        string
 	Manager        *core.Manager
 	OpenTerminal   func(alias string) error
+	AIRuleSnippet  func() string
 	PS7ShimSnippet func() string
 	InstallPS7Shim func() (string, error)
 	ConfigWatchDir string
@@ -878,6 +879,16 @@ func (a *App) openExternalURL(c *ui.Context, url string) {
 	if c != nil {
 		c.OpenURL(url)
 	}
+}
+
+func (a *App) aiRuleSnippet() string {
+	a.mu.Lock()
+	fn := a.cfg.AIRuleSnippet
+	a.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return ""
 }
 
 func (a *App) ps7Snippet() string {

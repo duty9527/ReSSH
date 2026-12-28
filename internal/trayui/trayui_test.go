@@ -634,6 +634,9 @@ func TestSettingsTOTPAndPS7(t *testing.T) {
 
 	app := NewWithConfig(Config{
 		Manager: mgr,
+		AIRuleSnippet: func() string {
+			return "## Windows SSH\nUse sshc exec <host> -- <cmd>"
+		},
 		PS7ShimSnippet: func() string {
 			return "# >>> ssh-continue >>>\nfunction ssh { sshc @args }\n# <<< ssh-continue <<<"
 		},
@@ -670,6 +673,14 @@ func TestSettingsTOTPAndPS7(t *testing.T) {
 	}
 	if got, ok, _ := creds.Get("corp-jump", core.CredTOTPSecret); !ok || got != "JBSWY3DPEHPK3PXP" {
 		t.Fatalf("expected TOTP secret saved, got ok=%v secret=%q", ok, got)
+	}
+
+	// Copy AI rule snippet (visible when IsWindows=true)
+	if err := tt.Click("复制规则"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("已复制") || tt.Clipboard() == "" {
+		t.Fatalf("expected AI rule copied to clipboard, got %q", tt.Clipboard())
 	}
 
 	// Copy PS7 shim
