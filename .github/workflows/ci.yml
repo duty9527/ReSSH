@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check i18n catalogs
+        if: runner.os == 'macOS'
+        run: go tool mygo i18n check -generated
+
+      - name: Run tests (macOS)
+        if: runner.os == 'macOS'
+        run: go test -race -tags=mygo_nowebview ./...
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go test -tags=mygo_nowebview ./...
+
+  cross-build:
+    name: Cross-build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: arm64
+            tags: mygo_nowebview,no_gomux
+          - goos: darwin
+            goarch: amd64
+            tags: mygo_nowebview,no_gomux
+          - goos: windows
+            goarch: arm64
+            tags: mygo_nowebview
+          - goos: windows
+            goarch: amd64
+            tags: mygo_nowebview
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build GUI & CLI (${{ matrix.goos }}/${{ matrix.goarch }})
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          TAGS: ${{ matrix.tags }}
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -tags="${TAGS}" -o /dev/null ./cmd/ssh-continue
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/sshc

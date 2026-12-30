@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -119,16 +118,30 @@ type proxyAddr string
 func (a proxyAddr) Network() string { return "proxycommand" }
 func (a proxyAddr) String() string  { return string(a) }
 
+// buildWindowsProxyCmdLine constructs a Win32 CreateProcess command line using
+// `cmd.exe /S /C "<expanded>"`. Per cmd.exe /S /C semantics, exactly the single outer
+// quote pair is stripped and <expanded> (including quoted executables with spaces,
+// quoted arguments, and UNC paths) is executed verbatim without Go's \" re-escaping.
+func buildWindowsProxyCmdLine(cmdExe, expanded string) (string, error) {
+	if strings.ContainsAny(expanded, "\r\n\x00") {
+		return "", errors.New("proxycommand contains unsafe newline or NUL character")
+	}
+	exe := strings.TrimSpace(cmdExe)
+	if exe == "" {
+		exe = "cmd.exe"
+	}
+	exe = strings.Trim(exe, `"`)
+	return fmt.Sprintf(`"%s" /S /C "%s"`, exe, expanded), nil
+}
+
 func dialProxyCommand(tmpl string, host core.HostEntry, user string) (net.Conn, error) {
 	expanded, err := expandProxyCommand(tmpl, host, user)
 	if err != nil {
 		return nil, err
 	}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/C", expanded)
-	} else {
-		cmd = exec.Command("sh", "-c", expanded)
+	cmd, err := buildProxyExecCmd(expanded)
+	if err != nil {
+		return nil, err
 	}
 
 	stdin, err := cmd.StdinPipe()

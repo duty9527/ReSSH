@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -69,5 +70,34 @@ func TestBuildSSHArgsSafeAndRejectsInjection(t *testing.T) {
 		if err := OpenInTerminal(bad); err == nil {
 			t.Errorf("OpenInTerminal(%q) expected validation error", bad)
 		}
+	}
+}
+
+func TestDetectTerminalsAndSettingsPersistence(t *testing.T) {
+	opts := DetectTerminals()
+	if len(opts) < 2 {
+		t.Fatalf("expected at least auto + custom terminal options, got %+v", opts)
+	}
+	if opts[0].ID != TerminalAuto || opts[len(opts)-1].ID != TerminalCustom {
+		t.Fatalf("expected first=auto and last=custom, got %+v", opts)
+	}
+
+	settingsFile := filepath.Join(t.TempDir(), "settings.json")
+	defCfg, err := LoadTerminalConfig(settingsFile)
+	if err != nil || defCfg.AppID != TerminalAuto {
+		t.Fatalf("missing settings file should return auto, got %+v err=%v", defCfg, err)
+	}
+
+	if err := SaveTerminalConfig(settingsFile, TerminalConfig{AppID: TerminalCustom}); err == nil {
+		t.Fatal("expected error when saving custom terminal with empty path")
+	}
+
+	want := TerminalConfig{AppID: TerminalCustom, CustomPath: "/Applications/Ghostty.app"}
+	if err := SaveTerminalConfig(settingsFile, want); err != nil {
+		t.Fatalf("SaveTerminalConfig error: %v", err)
+	}
+	got, err := LoadTerminalConfig(settingsFile)
+	if err != nil || got != want {
+		t.Fatalf("LoadTerminalConfig = (%+v, %v), want %+v", got, err, want)
 	}
 }

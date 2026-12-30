@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -811,4 +812,51 @@ func runSubAskpass(bin, prompt string) (string, error) {
 	cmd := newExecCommand(bin, prompt)
 	out, err := cmd.Output()
 	return string(out), err
+}
+
+func TestBuildTargetAndFlagsManagedVsUnmanaged(t *testing.T) {
+	target, flags, err := buildTargetAndFlags(core.HostEntry{
+		Alias:    "managed-box",
+		HostName: "10.0.0.10",
+		User:     "root",
+		Source:   "managed",
+	})
+	if err != nil {
+		t.Fatalf("buildTargetAndFlags(managed) error: %v", err)
+	}
+	if target != "managed-box" || !reflect.DeepEqual(flags, []string{"-l", "root"}) {
+		t.Fatalf("managed got target=%q flags=%v, want target=managed-box flags=[-l root]", target, flags)
+	}
+
+	target2, flags2, err := buildTargetAndFlags(core.HostEntry{
+		Alias:    "user-box",
+		HostName: "10.0.0.11",
+		User:     "ops",
+		Source:   "ssh_config",
+	})
+	if err != nil {
+		t.Fatalf("buildTargetAndFlags(ssh_config) error: %v", err)
+	}
+	if target2 != "user-box" || len(flags2) != 0 {
+		t.Fatalf("unmanaged ssh_config should not inject -l flag: target=%q flags=%v", target2, flags2)
+	}
+}
+
+func TestFormatSSHFailurePreservesKeyErrors(t *testing.T) {
+	got := formatSSHFailure([]string{
+		"Identity file /Users/alice/.ssh/missing_key not accessible: No such file or directory.",
+		"alice@10.0.0.10: Permission denied (publickey).",
+	}, nil)
+	if !strings.Contains(got, "Identity file /Users/alice/.ssh/missing_key not accessible") ||
+		!strings.Contains(got, "Permission denied (publickey)") {
+		t.Fatalf("formatSSHFailure lost key error context: %q", got)
+	}
+
+	gotSingle := formatSSHFailure([]string{
+		"Warning: Permanently added '10.0.0.10' (ED25519) to the list of known hosts.",
+		"root@10.0.0.10: Permission denied (publickey).",
+	}, nil)
+	if gotSingle != "root@10.0.0.10: Permission denied (publickey)." {
+		t.Fatalf("formatSSHFailure single = %q", gotSingle)
+	}
 }

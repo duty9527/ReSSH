@@ -594,7 +594,16 @@ func buildTargetAndFlags(host core.HostEntry) (string, []string, error) {
 	if err := validateSSHToken(target, "host alias"); err != nil {
 		return "", nil, err
 	}
-	return target, nil, nil
+	var flags []string
+	if host.Source == "managed" {
+		if u := strings.TrimSpace(host.User); u != "" {
+			if err := validateSSHToken(u, "user"); err != nil {
+				return "", nil, err
+			}
+			flags = append(flags, "-l", u)
+		}
+	}
+	return target, flags, nil
 }
 
 func validateSSHToken(val, label string) error {
@@ -763,12 +772,34 @@ func splitCRLF(data []byte, atEOF bool) (advance int, token []byte, err error) {
 }
 
 func formatSSHFailure(stderrLines []string, waitErr error) string {
-	for i := len(stderrLines) - 1; i >= 0; i-- {
-		line := stderrLines[i]
-		// Filter noisy mux-check messages if any; return the most relevant error line.
-		if line != "" && !strings.HasPrefix(strings.ToLower(line), "warning: permanently added") {
-			return line
+	var keyErr string
+	var lastErr string
+	for _, line := range stderrLines {
+		if line == "" {
+			continue
 		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "warning: permanently added") {
+			continue
+		}
+		if strings.Contains(lower, "identity file") && strings.Contains(lower, "not accessible") ||
+			strings.Contains(lower, "no such identity") ||
+			strings.Contains(lower, "permissions") && strings.Contains(lower, "too open") ||
+			strings.Contains(lower, "invalid format") {
+			if keyErr == "" {
+				keyErr = line
+			}
+		}
+		lastErr = line
+	}
+	if keyErr != "" && lastErr != "" && keyErr != lastErr {
+		return keyErr + "; " + lastErr
+	}
+	if lastErr != "" {
+		return lastErr
+	}
+	if keyErr != "" {
+		return keyErr
 	}
 	if len(stderrLines) > 0 {
 		return stderrLines[len(stderrLines)-1]

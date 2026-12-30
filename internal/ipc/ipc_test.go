@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,13 +47,16 @@ func (m *mockHandler) List(ctx context.Context) ([]core.ConnStatus, error) {
 	return out, nil
 }
 
-func (m *mockHandler) Status(ctx context.Context, host string) (core.ConnStatus, error) {
+func (m *mockHandler) Status(ctx context.Context, req StatusRequest) (core.ConnStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if st, ok := m.hosts[host]; ok {
+	if st, ok := m.hosts[req.Target.Host]; ok {
 		return st, nil
 	}
-	return core.ConnStatus{Alias: host, State: core.StateDisconnected, Backend: "gomux"}, nil
+	if st, ok := m.hosts[req.Host]; ok {
+		return st, nil
+	}
+	return core.ConnStatus{Alias: req.Host, State: core.StateDisconnected, Backend: "gomux"}, nil
 }
 
 func (m *mockHandler) Exec(ctx context.Context, req ExecRequest) (int, error) {
@@ -71,39 +75,70 @@ func (m *mockHandler) Exec(ctx context.Context, req ExecRequest) (int, error) {
 	case "block":
 		<-ctx.Done()
 		return 130, ctx.Err()
+	case "read-stdin-then-block":
+		if _, err := io.ReadAll(req.Stdin); err != nil {
+			return 1, err
+		}
+		_, _ = io.WriteString(req.Stdout, "eof-seen\n")
+		<-ctx.Done()
+		return 130, ctx.Err()
+	case "large-output":
+		chunk := bytes.Repeat([]byte("0123456789abcdef"), 64*1024) // 1MB
+		_, _ = req.Stdout.Write(chunk)
+		return 0, nil
 	default:
-		_, _ = fmt.Fprintf(req.Stdout, "cmd=%s args=%v", req.Command, req.Args)
+		_, _ = fmt.Fprintf(req.Stdout, "cmd=%s args=%v raw=%v", req.Command, req.Args, req.RawCommand)
 		return 0, nil
 	}
 }
 
-func (m *mockHandler) SFTPPut(ctx context.Context, host, remotePath string, r io.Reader, mode os.FileMode) error {
-	data, err := io.ReadAll(r)
+func (m *mockHandler) SFTPPut(ctx context.Context, req SFTPPutRequest) (SFTPPutResult, error) {
+	data, err := io.ReadAll(req.Reader)
 	if err != nil {
-		return err
+		return SFTPPutResult{}, err
 	}
 	m.mu.Lock()
-	m.files[host+":"+remotePath] = data
+	m.files[req.Host+":"+req.RemotePath] = data
 	m.mu.Unlock()
+	return SFTPPutResult{BytesWritten: int64(len(data))}, nil
+}
+
+func (m *mockHandler) SFTPGet(ctx context.Context, req SFTPGetRequest) (SFTPGetResult, error) {
+	m.mu.Lock()
+	data, ok := m.files[req.Host+":"+req.RemotePath]
+	m.mu.Unlock()
+	if !ok {
+		return SFTPGetResult{}, os.ErrNotExist
+	}
+	n, err := req.Writer.Write(data)
+	return SFTPGetResult{BytesRead: int64(n), Mode: 0o644}, err
+}
+
+func (m *mockHandler) SFTPStat(ctx context.Context, target TargetSpec, remotePath string) (SFTPEntry, error) {
+	m.mu.Lock()
+	data, ok := m.files[target.Host+":"+remotePath]
+	m.mu.Unlock()
+	if !ok {
+		return SFTPEntry{}, os.ErrNotExist
+	}
+	return SFTPEntry{Name: filepath.Base(remotePath), Path: remotePath, Size: int64(len(data)), Mode: 0o644}, nil
+}
+
+func (m *mockHandler) SFTPList(ctx context.Context, target TargetSpec, remotePath string) ([]SFTPEntry, error) {
+	return nil, nil
+}
+
+func (m *mockHandler) SFTPMkdir(ctx context.Context, target TargetSpec, remotePath string, mode os.FileMode) error {
 	return nil
 }
 
-func (m *mockHandler) SFTPGet(ctx context.Context, host, remotePath string, w io.Writer) error {
-	m.mu.Lock()
-	data, ok := m.files[host+":"+remotePath]
-	m.mu.Unlock()
-	if !ok {
-		return os.ErrNotExist
-	}
-	_, err := w.Write(data)
-	return err
-}
+var testIPCPipeSeq atomic.Uint64
 
 func startTestServer(t *testing.T, h Handler) (string, *Client, func()) {
 	t.Helper()
 	var ep string
 	if runtime.GOOS == "windows" {
-		ep = fmt.Sprintf(`\\.\pipe\ssh-continue-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+		ep = fmt.Sprintf(`\\.\pipe\ssh-continue-test-%d-%d-%d`, os.Getpid(), time.Now().UnixNano(), testIPCPipeSeq.Add(1))
 	} else {
 		dir, err := os.MkdirTemp("/tmp", "sshc-ipc-*")
 		if err != nil {
@@ -278,5 +313,117 @@ func TestSFTPPutAndGet(t *testing.T) {
 
 	if err := client.SFTPGet(ctx, "web1", "/tmp/missing.bin", &got); err == nil {
 		t.Fatalf("expected error for missing file")
+	}
+}
+
+func TestExecCancelAfterStdinEOFAndRawCommandAndLargeOutput(t *testing.T) {
+	_, client, cleanup := startTestServer(t, newMockHandler())
+	defer cleanup()
+
+	// Regression test for server.go handleExec bug:
+	// Once stdin hits EOF, server MUST keep listening for frameCancel / disconnect
+	// and cancel execCtx promptly instead of hanging.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	var out bytes.Buffer
+	start := time.Now()
+	code, err := client.Exec(cancelCtx, ExecRequest{
+		Host:    "web1",
+		Command: "read-stdin-then-block",
+		Stdin:   bytes.NewBufferString("script-body\n"),
+		Stdout:  &out,
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected cancellation error after stdin EOF, got code=%d err=nil", code)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("cancel after stdin EOF took too long (%v); server likely hung after frameStdinEOF", elapsed)
+	}
+	if out.String() != "eof-seen\n" {
+		t.Fatalf("stdout = %q, want %q", out.String(), "eof-seen\n")
+	}
+
+	// Verify RawCommand flag propagates across IPC frame.
+	out.Reset()
+	code, err = client.Exec(context.Background(), ExecRequest{
+		Host:       "web1",
+		Command:    "  echo raw  ",
+		RawCommand: true,
+		Stdout:     &out,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Exec raw failed: code=%d err=%v", code, err)
+	}
+	if out.String() != "cmd=  echo raw   args=[] raw=true" {
+		t.Fatalf("raw command output = %q", out.String())
+	}
+
+	// Verify >= 1MB output streaming over IPC.
+	out.Reset()
+	code, err = client.Exec(context.Background(), ExecRequest{
+		Host:    "web1",
+		Command: "large-output",
+		Stdout:  &out,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("large-output failed: code=%d err=%v", code, err)
+	}
+	if out.Len() != 1024*1024 {
+		t.Fatalf("large-output len = %d, want %d", out.Len(), 1024*1024)
+	}
+}
+
+type resizeCaptureHandler struct {
+	mockHandler
+	gotRows    int
+	gotCols    int
+	gotResizes [][2]int
+	mu         sync.Mutex
+}
+
+func (h *resizeCaptureHandler) Exec(ctx context.Context, req ExecRequest) (int, error) {
+	h.mu.Lock()
+	h.gotRows = req.Rows
+	h.gotCols = req.Cols
+	h.mu.Unlock()
+	select {
+	case sz := <-req.ResizeCh:
+		h.mu.Lock()
+		h.gotResizes = append(h.gotResizes, sz)
+		h.mu.Unlock()
+	case <-time.After(time.Second):
+		return 1, errors.New("timed out waiting for resize frame")
+	case <-ctx.Done():
+		return 130, ctx.Err()
+	}
+	return 0, nil
+}
+
+func TestExecTTYSizeAndResizeForwarding(t *testing.T) {
+	h := &resizeCaptureHandler{mockHandler: *newMockHandler()}
+	_, client, cleanup := startTestServer(t, h)
+	defer cleanup()
+
+	resizeCh := make(chan [2]int, 1)
+	resizeCh <- [2]int{42, 132}
+
+	code, err := client.Exec(context.Background(), ExecRequest{
+		Host:     "web1",
+		TTY:      true,
+		Rows:     30,
+		Cols:     120,
+		ResizeCh: resizeCh,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Exec TTY resize failed: code=%d err=%v", code, err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.gotRows != 30 || h.gotCols != 120 {
+		t.Fatalf("initial size = (%d,%d), want (30,120)", h.gotRows, h.gotCols)
+	}
+	if len(h.gotResizes) != 1 || h.gotResizes[0] != [2]int{42, 132} {
+		t.Fatalf("resizes = %v, want [[42 132]]", h.gotResizes)
 	}
 }

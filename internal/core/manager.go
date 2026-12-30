@@ -16,6 +16,7 @@ import (
 type Manager struct {
 	mu       sync.RWMutex
 	loader   HostLoader
+	store    HostStore
 	backend  Backend
 	creds    CredStore
 	prompter AuthPrompter
@@ -48,6 +49,112 @@ func (m *Manager) SetPrompter(p AuthPrompter) {
 	m.mu.Lock()
 	m.prompter = p
 	m.mu.Unlock()
+}
+
+// SetHostStore configures optional persistent storage for managed hosts created via UI.
+func (m *Manager) SetHostStore(s HostStore) {
+	m.mu.Lock()
+	m.store = s
+	m.mu.Unlock()
+}
+
+// CanManageHosts reports whether a persistent HostStore is configured.
+func (m *Manager) CanManageHosts() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.store != nil
+}
+
+// SaveHost persists a managed SSH host and refreshes the host list.
+func (m *Manager) SaveHost(entry HostEntry) error {
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	if store == nil {
+		return errors.New("主机存储不可用")
+	}
+	if err := store.SaveHost(entry); err != nil {
+		return err
+	}
+	return m.RefreshHosts()
+}
+
+// RenameHost updates an existing managed host, atomically renaming oldAlias to entry.Alias
+// when changed, disconnecting the old session, migrating saved credentials, and refreshing hosts.
+func (m *Manager) RenameHost(ctx context.Context, oldAlias string, entry HostEntry) error {
+	m.mu.RLock()
+	store := m.store
+	creds := m.creds
+	m.mu.RUnlock()
+	if store == nil {
+		return errors.New("主机存储不可用")
+	}
+
+	oldAlias = strings.TrimSpace(oldAlias)
+	targetAlias := strings.TrimSpace(entry.Alias)
+	if targetAlias == "" {
+		if parsed, err := ParseAdhocSpec(strings.TrimSpace(entry.HostName)); err == nil && parsed.HostName != "" {
+			targetAlias = parsed.HostName
+		} else {
+			targetAlias = strings.TrimSpace(entry.HostName)
+		}
+	}
+	if oldAlias == "" || oldAlias == targetAlias {
+		return m.SaveHost(entry)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = m.Disconnect(ctx, oldAlias)
+
+	if renamer, ok := store.(HostRenamer); ok {
+		if err := renamer.RenameHost(oldAlias, entry); err != nil {
+			return err
+		}
+	} else {
+		if err := store.SaveHost(entry); err != nil {
+			return err
+		}
+		if err := store.DeleteHost(oldAlias); err != nil {
+			return err
+		}
+	}
+
+	if creds != nil && targetAlias != "" {
+		for _, kind := range []CredKind{CredPassword, CredPassphrase, CredTOTPSecret} {
+			val, ok, err := creds.Get(oldAlias, kind)
+			if err != nil || !ok || val == "" {
+				continue
+			}
+			if setErr := creds.Set(targetAlias, kind, val); setErr == nil {
+				_ = creds.Delete(oldAlias, kind)
+			}
+		}
+	}
+
+	m.mu.Lock()
+	delete(m.statuses, oldAlias)
+	m.mu.Unlock()
+	return m.RefreshHosts()
+}
+
+// DeleteHost disconnects and deletes a managed SSH host, then refreshes the host list.
+func (m *Manager) DeleteHost(ctx context.Context, alias string) error {
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	if store == nil {
+		return errors.New("主机存储不可用")
+	}
+	_ = m.Disconnect(ctx, alias)
+	if err := store.DeleteHost(alias); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	delete(m.statuses, alias)
+	m.mu.Unlock()
+	return m.RefreshHosts()
 }
 
 // BackendName returns the active backend identifier.
@@ -108,7 +215,13 @@ func (m *Manager) RefreshHosts() error {
 			}
 		}
 	}
+	creds := m.creds
 	m.mu.Unlock()
+
+	if reconciler, ok := creds.(interface{ ReconcileHosts([]HostEntry) }); ok {
+		reconciler.ReconcileHosts(hosts)
+	}
+
 	m.emit()
 	return nil
 }
@@ -385,6 +498,19 @@ func (m *Manager) SaveCredential(alias string, kind CredKind, value string) erro
 		return errors.New("credential store unavailable")
 	}
 	if err := m.creds.Set(alias, kind, value); err != nil {
+		return err
+	}
+	m.emit()
+	return nil
+}
+
+// DeleteCredential deletes a single credential item (e.g. CredTOTPSecret) for alias
+// without removing other credentials such as passwords or key passphrases.
+func (m *Manager) DeleteCredential(alias string, kind CredKind) error {
+	if m.creds == nil {
+		return nil
+	}
+	if err := m.creds.Delete(alias, kind); err != nil {
 		return err
 	}
 	m.emit()

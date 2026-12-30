@@ -1,8 +1,12 @@
 package cred
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,5 +299,442 @@ func TestMyGoStorePresenceIndexNeverTouchesBackendOnHas(t *testing.T) {
 	}
 	if reloaded.Has("bastion", core.CredTOTPSecret) {
 		t.Fatal("expected totp cleared after DeleteAll")
+	}
+}
+
+type failingSetBackend struct {
+	*mockSecretBackend
+	failSet bool
+	failGet bool
+}
+
+func (b *failingSetBackend) Get(key string) ([]byte, error) {
+	if b.failGet {
+		return nil, errors.New("backend get policy denied")
+	}
+	return b.mockSecretBackend.Get(key)
+}
+
+func (b *failingSetBackend) Set(key string, value []byte) error {
+	if b.failSet {
+		return errors.New("backend set policy denied")
+	}
+	return b.mockSecretBackend.Set(key, value)
+}
+
+type enumerableMockBackend struct {
+	*mockSecretBackend
+	prefix string
+	failSet bool
+}
+
+func (b *enumerableMockBackend) Set(key string, value []byte) error {
+	if b.failSet {
+		return errors.New("write denied")
+	}
+	return b.mockSecretBackend.Set(key, value)
+}
+
+func (b *enumerableMockBackend) Enumerate(prefix string) ([]EnumeratedSecret, error) {
+	if b.prefix != "" && prefix != b.prefix {
+		return nil, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []EnumeratedSecret
+	for k, v := range b.data {
+		out = append(out, EnumeratedSecret{
+			TargetName: prefix + k,
+			Account:    k,
+			Value:      append([]byte(nil), v...),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Account < out[j].Account })
+	return out, nil
+}
+
+type memFallbackVault struct {
+	mu    sync.Mutex
+	items map[string][]byte
+}
+
+func newMemFallbackVault() *memFallbackVault {
+	return &memFallbackVault{items: make(map[string][]byte)}
+}
+
+func (v *memFallbackVault) Get(key string) ([]byte, bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	val, ok := v.items[key]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), val...), true, nil
+}
+
+func (v *memFallbackVault) Set(key string, value []byte) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.items[key] = append([]byte(nil), value...)
+	return nil
+}
+
+func (v *memFallbackVault) Delete(key string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.items, key)
+	return nil
+}
+
+func (v *memFallbackVault) ListKeys() ([]string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	keys := make([]string, 0, len(v.items))
+	for k := range v.items {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func TestMyGoStoreSchemaV1BackwardCompatAndCorruptNoClobber(t *testing.T) {
+	tmpDir := t.TempDir()
+	idxPath := filepath.Join(tmpDir, "cred_index.json")
+
+	// 1. Write v1 index file and ensure v1 loads and upgrades to v2 on save.
+	v1JSON := `{"version":1,"hosts":{"legacy-box":["password","totp_secret"]}}`
+	if err := os.WriteFile(idxPath, []byte(v1JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := newMockSecretBackend()
+	_ = backend.Set("legacy-box:password", []byte("pw1"))
+	_ = backend.Set("legacy-box:totp_secret", []byte("JBSWY3DPEHPK3PXP"))
+
+	store := NewMyGoStore(WithIndexPath(idxPath), WithBackend(backend))
+	if !store.Has("legacy-box", core.CredPassword) || !store.Has("legacy-box", core.CredTOTPSecret) {
+		t.Fatal("failed to load v1 presence index")
+	}
+
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "legacy-box", HostName: "10.1.2.3", User: "ops", Port: 2222},
+	})
+
+	raw, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk presenceIndexDisk
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	if disk.Version != 2 {
+		t.Fatalf("expected upgraded schema version 2, got %d", disk.Version)
+	}
+	wantMeta := HostCredMeta{HostName: "10.1.2.3", User: "ops", Port: 2222}
+	if disk.Meta["legacy-box"] != wantMeta {
+		t.Fatalf("expected HostCredMeta %+v, got %+v", wantMeta, disk.Meta["legacy-box"])
+	}
+
+	// 2. Corrupt cred_index.json must never be clobbered.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt_index.json")
+	const corruptPayload = "{not valid json!!!"
+	if err := os.WriteFile(corruptPath, []byte(corruptPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptStore := NewMyGoStore(WithIndexPath(corruptPath), WithBackend(backend))
+	corruptStore.ReconcileHosts([]core.HostEntry{{Alias: "legacy-box", HostName: "10.1.2.3"}})
+	_ = corruptStore.Set("another", core.CredPassword, "abc")
+
+	afterRaw, err := os.ReadFile(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterRaw) != corruptPayload {
+		t.Fatalf("corrupt cred_index.json was clobbered! got %q, want %q", string(afterRaw), corruptPayload)
+	}
+}
+
+func TestMyGoStoreLegacyIndexDirectoryMigrationIdempotent(t *testing.T) {
+	tmpDir := t.TempDir()
+	primaryIdx := filepath.Join(tmpDir, "primary", "cred_index.json")
+	legacyIdx := filepath.Join(tmpDir, "legacy", "cred_index.json")
+	if err := os.MkdirAll(filepath.Dir(legacyIdx), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyIdx, []byte(`{"version":1,"hosts":{"old-srv":["password"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := newMockSecretBackend()
+	_ = backend.Set("old-srv:password", []byte("s3cr3t"))
+
+	store := NewMyGoStore(
+		WithIndexPath(primaryIdx),
+		WithLegacyIndexPaths(legacyIdx),
+		WithBackend(backend),
+	)
+	if !store.Has("old-srv", core.CredPassword) {
+		t.Fatal("expected legacy index entry merged non-destructively")
+	}
+	// Legacy file must still exist intact.
+	if _, err := os.Stat(legacyIdx); err != nil {
+		t.Fatalf("legacy index file should not be deleted: %v", err)
+	}
+
+	// Delete entry and reload with same legacy path: idempotency must prevent re-importing.
+	if err := store.Delete("old-srv", core.CredPassword); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := NewMyGoStore(
+		WithIndexPath(primaryIdx),
+		WithLegacyIndexPaths(legacyIdx),
+		WithBackend(backend),
+	)
+	if reloaded.Has("old-srv", core.CredPassword) {
+		t.Fatal("legacy index path should be recorded in migrated_paths and not re-imported")
+	}
+}
+
+func TestMyGoStoreDiscoveryLegacyServiceMigrationAndWriteFailureSafety(t *testing.T) {
+	tmpDir := t.TempDir()
+	idxPath := filepath.Join(tmpDir, "cred_index.json")
+
+	// Primary backend supports enumeration and already has one key ("app-only:passphrase").
+	primary := &enumerableMockBackend{
+		mockSecretBackend: newMockSecretBackend(),
+		prefix:            DefaultServiceName + "/",
+	}
+	_ = primary.Set("app-only:passphrase", []byte("pass-key"))
+
+	// Legacy service "ssh-continue" has a password that should migrate.
+	legacy := &enumerableMockBackend{
+		mockSecretBackend: newMockSecretBackend(),
+		prefix:            "ssh-continue/",
+	}
+	_ = legacy.Set("win-box:password", []byte("win-secret"))
+
+	// Legacy service "SSH Continue" fails when primary fails write -> legacy entry must remain untouched.
+	legacyTitle := &enumerableMockBackend{
+		mockSecretBackend: newMockSecretBackend(),
+		prefix:            "SSH Continue/",
+	}
+	_ = legacyTitle.Set("other-box:totp_secret", []byte("JBSWY3DPEHPK3PXP"))
+
+	// Case 1: write fails during legacy migration -> must NOT lose legacy entry or mark service migrated.
+	primary.failSet = true
+	storeFail := NewMyGoStore(
+		WithIndexPath(idxPath),
+		WithBackend(primary),
+		WithLegacyBackends(map[string]SecretBackend{
+			"ssh-continue": legacy,
+			"SSH Continue": legacyTitle,
+		}),
+	)
+	if !storeFail.Has("app-only", core.CredPassphrase) {
+		t.Fatal("expected primary enumerated credential to populate presence index")
+	}
+	if storeFail.Has("win-box", core.CredPassword) {
+		t.Fatal("failed migration write must not mark credential present")
+	}
+	if _, err := legacy.Get("win-box:password"); err != nil {
+		t.Fatalf("legacy entry must not be deleted on write failure: %v", err)
+	}
+
+	// Case 2: write succeeds -> both primary and legacy entries discovered and migrated.
+	primary.failSet = false
+	storeOK := NewMyGoStore(
+		WithIndexPath(idxPath),
+		WithBackend(primary),
+		WithLegacyBackends(map[string]SecretBackend{
+			"ssh-continue": legacy,
+			"SSH Continue": legacyTitle,
+		}),
+	)
+	if !storeOK.Has("win-box", core.CredPassword) || !storeOK.Has("other-box", core.CredTOTPSecret) {
+		t.Fatal("expected legacy credentials migrated and indexed")
+	}
+	gotPW, ok, err := storeOK.Get("win-box", core.CredPassword)
+	if err != nil || !ok || gotPW != "win-secret" {
+		t.Fatalf("migrated secret mismatch: (%q, %v, %v)", gotPW, ok, err)
+	}
+}
+
+func TestMyGoStoreLegacyServiceKnownAliasProbeAndFallbackVault(t *testing.T) {
+	tmpDir := t.TempDir()
+	idxPath := filepath.Join(tmpDir, "cred_index.json")
+
+	// Simulate enterprise policy blocking OS credential backend writes/reads -> fallback vault.
+	primary := &failingSetBackend{
+		mockSecretBackend: newMockSecretBackend(),
+		failSet:           true,
+		failGet:           true,
+	}
+	vault := newMemFallbackVault()
+
+	// Legacy non-enumerable backend (simulating macOS Keychain).
+	legacy := newMockSecretBackend()
+	_ = legacy.Set("known-host:password", []byte("legacy-mac-pw"))
+	_ = legacy.Set("unknown-unconfigured:password", []byte("should-not-probe"))
+
+	store := NewMyGoStore(
+		WithIndexPath(idxPath),
+		WithBackend(primary),
+		WithFallbackVault(vault),
+		WithLegacyBackends(map[string]SecretBackend{
+			"ssh-continue": legacy,
+		}),
+	)
+
+	// ReconcileHosts with known host probes only known-host, NOT unknown-unconfigured.
+	beforeGets := legacy.getCalls.Load()
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "known-host", HostName: "10.0.0.50", User: "alice", Port: 22},
+	})
+	if legacy.getCalls.Load() == beforeGets {
+		t.Fatal("expected legacy lookup for known host")
+	}
+	if store.Has("unknown-unconfigured", core.CredPassword) {
+		t.Fatal("must not probe or index unknown aliases")
+	}
+	if !store.Has("known-host", core.CredPassword) {
+		t.Fatal("expected known-host migrated into fallback vault")
+	}
+	val, ok, err := store.Get("known-host", core.CredPassword)
+	if err != nil || !ok || val != "legacy-mac-pw" {
+		t.Fatalf("Get from fallback vault = (%q, %v, %v)", val, ok, err)
+	}
+
+	// Reload from disk + vault: vault.ListKeys restores presence on fresh startup.
+	reloaded := NewMyGoStore(
+		WithIndexPath(filepath.Join(tmpDir, "fresh_index.json")),
+		WithBackend(primary),
+		WithFallbackVault(vault),
+	)
+	if !reloaded.Has("known-host", core.CredPassword) {
+		t.Fatal("expected fresh store to discover keys from fallback vault")
+	}
+
+	if err := reloaded.DeleteAll("known-host"); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Has("known-host", core.CredPassword) {
+		t.Fatal("expected DeleteAll to clear fallback vault")
+	}
+}
+
+func TestMyGoStoreAdhocAndRenamedAliasMigration(t *testing.T) {
+	tmpDir := t.TempDir()
+	idxPath := filepath.Join(tmpDir, "cred_index.json")
+	backend := newMockSecretBackend()
+
+	store := NewMyGoStore(WithIndexPath(idxPath), WithBackend(backend))
+	if err := store.Set("ops@10.0.0.8:2222", core.CredPassword, "adhoc-pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("old-name", core.CredTOTPSecret, "JBSWY3DPEHPK3PXP"); err != nil {
+		t.Fatal(err)
+	}
+	// Record HostCredMeta for old-name.
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "old-name", HostName: "10.0.0.9", User: "admin", Port: 2200},
+	})
+
+	// Now reconcile renamed hosts.
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "prod-web", HostName: "10.0.0.8", User: "ops", Port: 2222},
+		{Alias: "new-name", HostName: "10.0.0.9", User: "admin", Port: 2200},
+	})
+
+	if pw, ok, err := store.Get("prod-web", core.CredPassword); err != nil || !ok || pw != "adhoc-pass" {
+		t.Fatalf("expected adhoc password migrated to prod-web, got (%q, %v, %v)", pw, ok, err)
+	}
+	if totp, ok, err := store.Get("new-name", core.CredTOTPSecret); err != nil || !ok || totp != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("expected TOTP migrated via HostCredMeta to new-name, got (%q, %v, %v)", totp, ok, err)
+	}
+	// Old entries must remain preserved safely.
+	if !store.Has("ops@10.0.0.8:2222", core.CredPassword) || !store.Has("old-name", core.CredTOTPSecret) {
+		t.Fatal("legacy alias credentials must be preserved safely")
+	}
+
+	// Ambiguous meta (two distinct aliases with identical HostCredMeta) must NOT auto-migrate.
+	if err := store.Set("dup-1", core.CredPassphrase, "p1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("dup-2", core.CredPassphrase, "p2"); err != nil {
+		t.Fatal(err)
+	}
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "dup-1", HostName: "10.0.0.99", User: "root", Port: 22},
+		{Alias: "dup-2", HostName: "10.0.0.99", User: "root", Port: 22},
+	})
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "ambig-target", HostName: "10.0.0.99", User: "root", Port: 22},
+	})
+	if store.Has("ambig-target", core.CredPassphrase) {
+		t.Fatal("ambiguous HostCredMeta match should not auto-migrate")
+	}
+	_ = reflect.DeepEqual(nil, nil)
+}
+
+func TestMyGoStoreReconcileIsolationCrossPortCrossUserAndStaleLegacy(t *testing.T) {
+	tmpDir := t.TempDir()
+	idxPath := filepath.Join(tmpDir, "cred_index.json")
+	backend := newMockSecretBackend()
+
+	store := NewMyGoStore(WithIndexPath(idxPath), WithBackend(backend))
+	// Port-22 adhoc and userless adhoc entries for 10.0.0.5.
+	if err := store.Set("alice@10.0.0.5", core.CredPassword, "pw-alice-22"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("10.0.0.5", core.CredPassword, "pw-userless-22"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Different port (2222) and different users (root/bob) must NOT steal port-22 or userless secrets.
+	store.ReconcileHosts([]core.HostEntry{
+		{Alias: "alice-2222", HostName: "10.0.0.5", User: "alice", Port: 2222},
+		{Alias: "root-22", HostName: "10.0.0.5", User: "root", Port: 22},
+		{Alias: "bob-22", HostName: "10.0.0.5", User: "bob", Port: 22},
+	})
+	if store.Has("alice-2222", core.CredPassword) {
+		t.Fatal("port-2222 host must not steal port-22 password from alice@10.0.0.5")
+	}
+	if store.Has("root-22", core.CredPassword) || store.Has("bob-22", core.CredPassword) {
+		t.Fatal("named users must not steal userless adhoc password from 10.0.0.5")
+	}
+
+	// 2. Conflicting literal-IP HostCredMeta and hosts entry must prevent leakage even to userless port-22 host.
+	store2 := NewMyGoStore(WithIndexPath(filepath.Join(tmpDir, "idx2.json")), WithBackend(newMockSecretBackend()))
+	_ = store2.Set("10.0.0.6", core.CredPassword, "literal-alice-2222")
+	// Record meta for literal alias "10.0.0.6" as alice:2222.
+	store2.ReconcileHosts([]core.HostEntry{
+		{Alias: "10.0.0.6", HostName: "10.0.0.6", User: "alice", Port: 2222},
+	})
+	store2.ReconcileHosts([]core.HostEntry{
+		{Alias: "10.0.0.6", HostName: "10.0.0.6", User: "alice", Port: 2222},
+		{Alias: "userless-22", HostName: "10.0.0.6", User: "", Port: 22},
+		{Alias: "bob-22", HostName: "10.0.0.6", User: "bob", Port: 22},
+	})
+	if store2.Has("userless-22", core.CredPassword) || store2.Has("bob-22", core.CredPassword) {
+		t.Fatal("conflicting HostCredMeta/hosts entry leaked credential across user/port")
+	}
+
+	// 3. Stale legacy service password must NOT overwrite newer primary secret when cred_index.json is missing.
+	primary := newMockSecretBackend()
+	_ = primary.Set("prod:password", []byte("newer-primary-pw"))
+	legacy := newMockSecretBackend()
+	_ = legacy.Set("prod:password", []byte("stale-legacy-pw"))
+
+	store3 := NewMyGoStore(
+		WithIndexPath(filepath.Join(tmpDir, "missing_idx.json")),
+		WithBackend(primary),
+		WithLegacyBackends(map[string]SecretBackend{"ssh-continue": legacy}),
+	)
+	store3.ReconcileHosts([]core.HostEntry{
+		{Alias: "prod", HostName: "10.0.0.7", User: "root", Port: 22},
+	})
+	gotPW, ok, err := store3.Get("prod", core.CredPassword)
+	if err != nil || !ok || gotPW != "newer-primary-pw" {
+		t.Fatalf("stale legacy overwrote newer primary secret: (%q, %v, %v)", gotPW, ok, err)
 	}
 }

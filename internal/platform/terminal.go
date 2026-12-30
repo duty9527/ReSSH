@@ -10,14 +10,47 @@ import (
 
 const forbiddenMetachars = " \t\r\n\x00`$;&|<>(){}'\"\\!*?#%^"
 
-// OpenInTerminal opens the user's native OS terminal application and starts an
-// interactive SSH session to alias, guarding strictly against shell or argument injection.
+// OpenInTerminal opens the user's configured (or auto-detected) OS terminal application
+// and starts an interactive SSH session to alias, guarding strictly against injection.
 func OpenInTerminal(alias string) error {
+	cfg, _ := LoadTerminalConfig("")
+	return OpenInTerminalWithConfig(alias, cfg)
+}
+
+// OpenInTerminalWithConfig opens the terminal chosen by cfg and starts an interactive SSH session.
+func OpenInTerminalWithConfig(alias string, cfg TerminalConfig) error {
 	sshArgs, err := BuildSSHArgs(alias)
 	if err != nil {
 		return err
 	}
-	return openTerminalWithSSH(sshArgs)
+	return openTerminalWithSSH(sshArgs, cfg.Normalize())
+}
+
+// OpenInTerminalCommand opens the user's configured (or auto-detected) terminal
+// running cmdPath with discrete args (used on Windows gomux to launch sshc.exe
+// over an existing multiplexed session without prompting for passwords).
+func OpenInTerminalCommand(cmdPath string, args []string) error {
+	cfg, _ := LoadTerminalConfig("")
+	return OpenInTerminalCommandWithConfig(cmdPath, args, cfg)
+}
+
+// OpenInTerminalCommandWithConfig opens the terminal chosen by cfg running cmdPath with args.
+func OpenInTerminalCommandWithConfig(cmdPath string, args []string, cfg TerminalConfig) error {
+	if strings.TrimSpace(cmdPath) == "" {
+		return errors.New("command path must not be empty")
+	}
+	return openTerminalWithCommand(cmdPath, args, cfg.Normalize())
+}
+
+// DetectTerminals returns the available terminal choices on the current platform,
+// always starting with "自动" and ending with "自定义".
+func DetectTerminals() []TerminalOption {
+	detected := detectPlatformTerminals()
+	out := make([]TerminalOption, 0, len(detected)+2)
+	out = append(out, TerminalOption{ID: TerminalAuto, Name: "自动"})
+	out = append(out, detected...)
+	out = append(out, TerminalOption{ID: TerminalCustom, Name: "自定义"})
+	return out
 }
 
 // BuildSSHArgs validates an SSH host alias or ad-hoc spec ("[user@]host[:port]")
@@ -53,7 +86,7 @@ func BuildSSHArgs(alias string) ([]string, error) {
 		return nil, fmt.Errorf("invalid SSH host in %q", alias)
 	}
 
-	// Handle ad-hoc "[user@]host:port" or "[user@][ipv6]:port" forms cleanly.
+	// Handle "[user@]host:port" or "[user@][ipv6]:port" forms cleanly.
 	if strings.HasPrefix(hostPort, "[") {
 		if h, p, err := net.SplitHostPort(hostPort); err == nil {
 			if err := validateHostAndPort(h, p); err != nil {

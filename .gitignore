@@ -4,5 +4,7 @@ dist/
 bin/
 *.app
 *.dmg
+*.pkg
 *.exe
+resources/windows-*/
 .DS_Store

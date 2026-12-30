@@ -57,6 +57,10 @@ type ConnStatus struct {
 	ConnectedAt time.Time `json:"connected_at,omitempty"`
 	AuthURL     string    `json:"auth_url,omitempty"`
 	PID         int       `json:"pid,omitempty"`
+	HostName    string    `json:"hostname,omitempty"`
+	User        string    `json:"user,omitempty"`
+	Port        int       `json:"port,omitempty"`
+	ProxyJump   string    `json:"proxy_jump,omitempty"`
 }
 
 // AuthKind identifies the kind of interactive prompt required during SSH login.
@@ -118,6 +122,17 @@ type CredStore interface {
 type HostLoader interface {
 	LoadHosts() ([]HostEntry, error)
 	Resolve(alias string) (HostEntry, error)
+}
+
+// HostStore persists user-created hosts managed by the application.
+type HostStore interface {
+	SaveHost(entry HostEntry) error
+	DeleteHost(alias string) error
+}
+
+// HostRenamer is an optional HostStore extension supporting atomic host alias renames.
+type HostRenamer interface {
+	RenameHost(oldAlias string, entry HostEntry) error
 }
 
 // Backend manages the underlying SSH multiplexed connections (OpenSSH ControlMaster or Go mux).

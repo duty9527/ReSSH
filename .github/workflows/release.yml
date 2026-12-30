@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (e.g. 0.1.0); leave empty to read from mygo.json'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check i18n catalogs
+        if: runner.os == 'macOS'
+        run: go tool mygo i18n check -generated
+
+      - name: Run tests (macOS)
+        if: runner.os == 'macOS'
+        run: go test -race -tags=mygo_nowebview ./...
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go test -tags=mygo_nowebview ./...
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: test
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Package macOS (${{ matrix.arch }})
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="$(sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json | head -n 1)"
+          fi
+          COMMIT="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          VERSION_LDFLAGS="-X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT} -X main.buildTime=${BUILD_TIME}"
+
+          GOFLAGS="-tags=mygo_nowebview,no_gomux" MYGO_LDFLAGS="${VERSION_LDFLAGS}" \
+            go tool mygo build -platform "darwin/${ARCH}" -version "${VERSION}"
+
+          mkdir -p dist
+          cp "build/darwin-${ARCH}/ressh-${VERSION}-${ARCH}.dmg" \
+             "dist/ReSSH-${VERSION}-macOS-${ARCH}.dmg"
+          cp "build/darwin-${ARCH}/ressh-${VERSION}-${ARCH}.pkg" \
+             "dist/ReSSH-${VERSION}-macOS-${ARCH}.pkg"
+          ls -lh dist/
+
+      - name: Upload macOS (${{ matrix.arch }}) artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-assets
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    needs: test
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Package Windows (${{ matrix.arch }})
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="$(sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json | head -n 1)"
+          fi
+          COMMIT="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          VERSION_LDFLAGS="-X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT} -X main.buildTime=${BUILD_TIME}"
+
+          rm -rf "resources/windows-${ARCH}"
+          mkdir -p "resources/windows-${ARCH}/bin"
+          CGO_ENABLED=0 GOOS=windows GOARCH="${ARCH}" \
+            go build -trimpath -ldflags="-s -w ${VERSION_LDFLAGS}" \
+            -o "resources/windows-${ARCH}/bin/ressh.exe" ./cmd/sshc
+          GOFLAGS="-tags=mygo_nowebview" MYGO_LDFLAGS="${VERSION_LDFLAGS}" \
+            go tool mygo build -platform "windows/${ARCH}" -version "${VERSION}"
+          rm -rf "resources/windows-${ARCH}"
+
+          mkdir -p dist
+          cp "build/windows-${ARCH}/ressh-setup-${VERSION}-${ARCH}.exe" \
+             "dist/ReSSH-${VERSION}-Windows-${ARCH}-Setup.exe"
+          ls -lh dist/
+
+      - name: Upload Windows (${{ matrix.arch }}) artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}-assets
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          TAG="${GITHUB_REF_NAME}"
+          EXTRA_ARGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" * --clobber --repo "${GH_REPO}"
+          else
+            gh release create "${TAG}" * \
+              --repo "${GH_REPO}" \
+              --title "ReSSH ${TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi

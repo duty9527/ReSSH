@@ -8,6 +8,7 @@ require (
 	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
+	golang.org/x/text v0.45.0
 )
 
 require (
@@ -20,7 +21,6 @@ require (
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	golang.org/x/image v0.46.0 // indirect
-	golang.org/x/text v0.45.0 // indirect
 )
 
 tool github.com/egoist/mygo/cmd/mygo

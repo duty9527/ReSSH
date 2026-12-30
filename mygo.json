@@ -1,12 +1,24 @@
 {
-  "name": "SSH Continue",
+  "name": "ReSSH",
+  "slug": "ressh",
   "identifier": "io.sshcontinue.app",
   "version": "0.1.0",
   "main": "./cmd/ssh-continue",
   "out": "build",
+  "resourcesExclude": ["icon.png"],
+  "i18n": {
+    "dir": "locales",
+    "source": "en"
+  },
   "macos": {
+    "dmgTitle": "ReSSH",
+    "formats": ["dmg", "pkg"],
     "infoPlist": {
-      "LSUIElement": true
+      "LSUIElement": true,
+      "NSAppleEventsUsageDescription": "用于在所选终端应用中打开 SSH 会话。"
     }
+  },
+  "windows": {
+    "installerInclude": "packaging/windows/installer.nsh"
   }
 }

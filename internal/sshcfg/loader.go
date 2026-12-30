@@ -78,9 +78,16 @@ func (l *Loader) LoadHosts() ([]core.HostEntry, error) {
 		return nil, err
 	}
 
+	managed := managedAliasesSet(ManagedConfigPath(cfgPath), home)
 	entries := make([]core.HostEntry, 0, len(aliases))
 	for _, alias := range aliases {
 		entry := resolveFromBlocks(blocks, alias, false)
+		if _, isManaged := managed[alias]; isManaged {
+			entry.Source = "managed"
+			if entry.User == "" {
+				entry.User = "root"
+			}
+		}
 		entries = append(entries, entry)
 	}
 	return entries, nil
@@ -125,10 +132,22 @@ func (l *Loader) Resolve(alias string) (core.HostEntry, error) {
 		}
 	}
 
+	managed := managedAliasesSet(ManagedConfigPath(cfgPath), home)
+	src := "ssh_config"
+	if _, isManaged := managed[alias]; isManaged {
+		src = "managed"
+	}
+
 	entry := resolveFromBlocks(blocks, alias, true)
+	entry.Source = src
+	explicitUser := ""
+	if src == "managed" && entry.User == "" {
+		entry.User = "root"
+		explicitUser = "root"
+	}
 
 	if l.shouldUseSSHG(alias) {
-		if enriched, ok := l.enrichWithSSHG(alias, alias, "", 0, false, "ssh_config", home, entry); ok {
+		if enriched, ok := l.enrichWithSSHG(alias, alias, explicitUser, 0, false, src, home, entry); ok {
 			return enriched, nil
 		}
 	}
@@ -249,8 +268,10 @@ func (l *Loader) enrichWithSSHG(
 				if _, isDef := defaultOpenSSHIdentityFiles[val]; !isDef {
 					sawNonDefaultIdentity = true
 				}
-				expanded := expandTilde(val, home)
-				sshGIdentities = appendUnique(sshGIdentities, expanded)
+				expanded := ExpandSSHPath(val, home, runtime.GOOS)
+				if expanded != "" {
+					sshGIdentities = appendUnique(sshGIdentities, expanded)
+				}
 			}
 		case "proxyjump":
 			if strings.EqualFold(val, "none") {

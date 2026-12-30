@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -221,8 +222,10 @@ func parseLine(raw string, st *parseState) {
 			if tok == "" || strings.EqualFold(tok, "none") {
 				continue
 			}
-			expanded := expandTilde(tok, st.homeDir)
-			st.current.identityFiles = appendUnique(st.current.identityFiles, expanded)
+			expanded := ExpandSSHPath(tok, st.homeDir, runtime.GOOS)
+			if expanded != "" {
+				st.current.identityFiles = appendUnique(st.current.identityFiles, expanded)
+			}
 		}
 
 	case "proxyjump":
@@ -497,6 +500,199 @@ func expandTilde(p, homeDir string) string {
 	return p
 }
 
+// StripMatchingQuotes trims whitespace and removes matching outer "..." or '...' quotes.
+func StripMatchingQuotes(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		break
+	}
+	return s
+}
+
+// ExpandSSHPath performs OS-aware expansion for SSH paths (such as IdentityFile):
+//   - trims whitespace and matching outer quotes
+//   - expands %USERPROFILE%, %HOME%, %HOMEDRIVE%%HOMEPATH% (case-insensitive) and $HOME / ${HOME}
+//   - expands ~, ~/..., ~\... to homeDir
+//   - resolves relative paths against <homeDir>/.ssh when not found as-is
+func ExpandSSHPath(raw, homeDir, goos string) string {
+	s := StripMatchingQuotes(raw)
+	if s == "" {
+		return ""
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if homeDir == "" {
+		homeDir = userHomeDir()
+	}
+
+	s = expandSSHEnvVars(s, homeDir)
+
+	if s == "~" {
+		if homeDir != "" {
+			s = homeDir
+		}
+	} else if strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
+		if homeDir != "" {
+			s = joinSSHPathForOS(goos, homeDir, s[2:])
+		}
+	}
+
+	if !isAbsSSHPathForOS(goos, s) {
+		foundAsIs := false
+		if goos == runtime.GOOS {
+			if _, err := os.Stat(s); err == nil {
+				foundAsIs = true
+			}
+		}
+		if !foundAsIs && homeDir != "" {
+			s = joinSSHPathForOS(goos, homeDir, ".ssh", s)
+		}
+	}
+
+	if goos == "windows" {
+		s = strings.ReplaceAll(s, "/", `\`)
+	}
+	return s
+}
+
+func expandSSHEnvVars(s, homeDir string) string {
+	homeEnv := os.Getenv("HOME")
+	if homeEnv == "" {
+		homeEnv = homeDir
+	}
+	userProfile := os.Getenv("USERPROFILE")
+	if userProfile == "" {
+		userProfile = homeDir
+	}
+	homeDrive := os.Getenv("HOMEDRIVE")
+	homePath := os.Getenv("HOMEPATH")
+	driveHome := ""
+	if homeDrive != "" && homePath != "" {
+		driveHome = homeDrive + homePath
+	} else {
+		driveHome = homeDir
+	}
+
+	if driveHome != "" {
+		s = replaceFold(s, "%HOMEDRIVE%%HOMEPATH%", driveHome)
+	}
+	if userProfile != "" {
+		s = replaceFold(s, "%USERPROFILE%", userProfile)
+	}
+	if homeEnv != "" {
+		s = replaceFold(s, "%HOME%", homeEnv)
+		s = strings.ReplaceAll(s, "${HOME}", homeEnv)
+		s = replaceDollarHome(s, homeEnv)
+	}
+	if homeDrive != "" {
+		s = replaceFold(s, "%HOMEDRIVE%", homeDrive)
+	}
+	if homePath != "" {
+		s = replaceFold(s, "%HOMEPATH%", homePath)
+	}
+	return s
+}
+
+func replaceFold(s, old, replacement string) string {
+	if old == "" || len(s) < len(old) {
+		return s
+	}
+	lowerS := strings.ToLower(s)
+	lowerOld := strings.ToLower(old)
+	var b strings.Builder
+	i := 0
+	for {
+		idx := strings.Index(lowerS[i:], lowerOld)
+		if idx < 0 {
+			if i == 0 {
+				return s
+			}
+			b.WriteString(s[i:])
+			return b.String()
+		}
+		b.WriteString(s[i : i+idx])
+		b.WriteString(replacement)
+		i += idx + len(old)
+	}
+}
+
+func replaceDollarHome(s, replacement string) string {
+	if !strings.Contains(s, "$HOME") {
+		return s
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		idx := strings.Index(s[i:], "$HOME")
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		b.WriteString(s[i : i+idx])
+		after := i + idx + len("$HOME")
+		if after < len(s) && (isASCIIAlphaNum(s[after]) || s[after] == '_') {
+			b.WriteString("$HOME")
+		} else {
+			b.WriteString(replacement)
+		}
+		i = after
+	}
+	return b.String()
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func isAbsSSHPathForOS(goos, p string) bool {
+	if p == "" {
+		return false
+	}
+	if goos == "windows" {
+		if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+			return true
+		}
+		return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") || strings.HasPrefix(p, `\`) || strings.HasPrefix(p, "/")
+	}
+	return strings.HasPrefix(p, "/")
+}
+
+func joinSSHPathForOS(goos, base string, elems ...string) string {
+	if goos == runtime.GOOS {
+		parts := make([]string, 0, 1+len(elems))
+		parts = append(parts, base)
+		parts = append(parts, elems...)
+		return filepath.Join(parts...)
+	}
+	sep := "/"
+	if goos == "windows" {
+		sep = `\`
+	}
+	res := strings.TrimRight(base, `\/`)
+	for _, el := range elems {
+		trimmed := strings.Trim(el, `\/`)
+		if trimmed == "" {
+			continue
+		}
+		if goos == "windows" {
+			trimmed = strings.ReplaceAll(trimmed, "/", `\`)
+		} else {
+			trimmed = strings.ReplaceAll(trimmed, `\`, "/")
+		}
+		if res == "" {
+			res = trimmed
+		} else {
+			res += sep + trimmed
+		}
+	}
+	return res
+}
+
 func canonicalPath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -581,7 +777,7 @@ func tokenizeArgs(s string) []string {
 				quote := ch
 				i++
 				for i < n && s[i] != quote {
-					if s[i] == '\\' && quote == '"' && i+1 < n && (s[i+1] == '"' || s[i+1] == '\\') {
+					if s[i] == '\\' && quote == '"' && i+1 < n && s[i+1] == '"' {
 						i++
 					}
 					tok.WriteByte(s[i])

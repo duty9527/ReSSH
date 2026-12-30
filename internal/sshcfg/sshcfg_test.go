@@ -418,3 +418,89 @@ Host *
 		t.Fatalf("ssh -G args = %q, want %q", gotArgs, wantArgs)
 	}
 }
+
+func TestExpandSSHPathAndTokenizeWindowsBackslashes(t *testing.T) {
+	t.Setenv("USERPROFILE", `C:\Users\Alice`)
+	t.Setenv("HOME", "/home/alice")
+	t.Setenv("HOMEDRIVE", "D:")
+	t.Setenv("HOMEPATH", `\Profiles\Alice`)
+
+	cases := []struct {
+		name string
+		raw  string
+		home string
+		goos string
+		want string
+	}{
+		{
+			name: "trims quotes and whitespace unix tilde",
+			raw:  `  "~/.ssh/id_ed25519"  `,
+			home: "/home/alice",
+			goos: "linux",
+			want: "/home/alice/.ssh/id_ed25519",
+		},
+		{
+			name: "single quoted windows path with spaces",
+			raw:  `'C:\Users\John Doe\.ssh\id_ed25519'`,
+			home: `C:\Users\John Doe`,
+			goos: "windows",
+			want: `C:\Users\John Doe\.ssh\id_ed25519`,
+		},
+		{
+			name: "windows USERPROFILE case-insensitive",
+			raw:  `%userprofile%\.ssh\id_rsa`,
+			home: `C:\Users\Fallback`,
+			goos: "windows",
+			want: `C:\Users\Alice\.ssh\id_rsa`,
+		},
+		{
+			name: "windows HOMEDRIVE+HOMEPATH case-insensitive",
+			raw:  `%HomeDrive%%HomePath%\.ssh\id_ecdsa`,
+			home: `C:\Users\Fallback`,
+			goos: "windows",
+			want: `D:\Profiles\Alice\.ssh\id_ecdsa`,
+		},
+		{
+			name: "unix dollar HOME and braced HOME",
+			raw:  `${HOME}/.ssh/id_ed25519`,
+			home: "/home/fallback",
+			goos: "darwin",
+			want: "/home/alice/.ssh/id_ed25519",
+		},
+		{
+			name: "relative identity resolved against dot ssh when missing in cwd",
+			raw:  "custom_deploy_key",
+			home: "/home/alice",
+			goos: "linux",
+			want: "/home/alice/.ssh/custom_deploy_key",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExpandSSHPath(tc.raw, tc.home, tc.goos)
+			if got != tc.want {
+				t.Fatalf("ExpandSSHPath(%q, %q, %q) = %q, want %q", tc.raw, tc.home, tc.goos, got, tc.want)
+			}
+		})
+	}
+
+	// Verify homeDir fallback when env vars are empty.
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("HOME", "")
+	t.Setenv("HOMEDRIVE", "")
+	t.Setenv("HOMEPATH", "")
+	if got := ExpandSSHPath(`%USERPROFILE%\.ssh\id_ed25519`, `C:\Users\Fallback`, "windows"); got != `C:\Users\Fallback\.ssh\id_ed25519` {
+		t.Fatalf("USERPROFILE fallback = %q", got)
+	}
+	if got := ExpandSSHPath(`$HOME/.ssh/id_ed25519`, "/Users/fallback", "darwin"); got != "/Users/fallback/.ssh/id_ed25519" {
+		t.Fatalf("$HOME fallback = %q", got)
+	}
+
+	// Verify tokenizeArgs does not corrupt Windows backslashes or UNC paths inside double quotes.
+	toks := tokenizeArgs(`"\\server\share\key" "C:\Users\John Doe\.ssh\id_ed25519"`)
+	wantToks := []string{`\\server\share\key`, `C:\Users\John Doe\.ssh\id_ed25519`}
+	if !reflect.DeepEqual(toks, wantToks) {
+		t.Fatalf("tokenizeArgs = %#v, want %#v", toks, wantToks)
+	}
+}

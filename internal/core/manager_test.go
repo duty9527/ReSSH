@@ -188,3 +188,177 @@ func TestAdhocInheritsResolvedControlPath(t *testing.T) {
 		t.Fatalf("Connect passed ControlPath=%q, want %q", backend.lastConnected.ControlPath, wantCP)
 	}
 }
+
+type fakeHostStore struct {
+	fakeLoader
+}
+
+func (s *fakeHostStore) SaveHost(entry HostEntry) error {
+	if entry.HostName == "" {
+		return errors.New("主机地址不能为空")
+	}
+	if entry.Alias == "" {
+		entry.Alias = entry.HostName
+	}
+	entry.Source = "managed"
+	for i := range s.hosts {
+		if s.hosts[i].Alias == entry.Alias {
+			s.hosts[i] = entry
+			return nil
+		}
+	}
+	s.hosts = append(s.hosts, entry)
+	return nil
+}
+
+func (s *fakeHostStore) DeleteHost(alias string) error {
+	out := s.hosts[:0]
+	for _, h := range s.hosts {
+		if h.Alias != alias {
+			out = append(out, h)
+		}
+	}
+	s.hosts = out
+	return nil
+}
+
+func TestManagerSaveAndDeleteManagedHost(t *testing.T) {
+	store := &fakeHostStore{}
+	backend := &fakeBackend{}
+	mgr := NewManager(store, backend, nil, nil)
+
+	if mgr.CanManageHosts() {
+		t.Fatal("expected CanManageHosts() false before SetHostStore")
+	}
+	if err := mgr.SaveHost(HostEntry{Alias: "dev", HostName: "10.0.0.8"}); err == nil {
+		t.Fatal("expected error when saving without HostStore")
+	}
+
+	mgr.SetHostStore(store)
+	if !mgr.CanManageHosts() {
+		t.Fatal("expected CanManageHosts() true after SetHostStore")
+	}
+
+	if err := mgr.SaveHost(HostEntry{Alias: "dev", HostName: "10.0.0.8", User: "root", Port: 2222}); err != nil {
+		t.Fatalf("SaveHost create failed: %v", err)
+	}
+	snap := mgr.Snapshot()
+	if len(snap) != 1 || snap[0].Host.Alias != "dev" || snap[0].Host.Port != 2222 || snap[0].Host.Source != "managed" {
+		t.Fatalf("unexpected snapshot after create: %+v", snap)
+	}
+
+	// Update existing managed host
+	if err := mgr.SaveHost(HostEntry{Alias: "dev", HostName: "10.0.0.9", User: "ops", Port: 22}); err != nil {
+		t.Fatalf("SaveHost update failed: %v", err)
+	}
+	snap = mgr.Snapshot()
+	if len(snap) != 1 || snap[0].Host.HostName != "10.0.0.9" || snap[0].Host.User != "ops" {
+		t.Fatalf("unexpected snapshot after update: %+v", snap)
+	}
+
+	// Connect then DeleteHost should disconnect and remove
+	if err := mgr.Connect(context.Background(), "dev"); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	if err := mgr.DeleteHost(context.Background(), "dev"); err != nil {
+		t.Fatalf("DeleteHost failed: %v", err)
+	}
+	if len(mgr.Snapshot()) != 0 {
+		t.Fatalf("expected empty snapshot after delete, got %+v", mgr.Snapshot())
+	}
+	st, _ := backend.Check(context.Background(), HostEntry{Alias: "dev"})
+	if st.State != StateDisconnected {
+		t.Fatalf("expected deleted host disconnected, got %+v", st)
+	}
+}
+
+type reconcilingCredStore struct {
+	mu         sync.Mutex
+	items      map[string]map[CredKind]string
+	reconciled [][]HostEntry
+}
+
+func (s *reconcilingCredStore) Get(alias string, kind CredKind) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.items[alias][kind]
+	return v, ok, nil
+}
+
+func (s *reconcilingCredStore) Set(alias string, kind CredKind, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[string]map[CredKind]string)
+	}
+	if s.items[alias] == nil {
+		s.items[alias] = make(map[CredKind]string)
+	}
+	s.items[alias][kind] = value
+	return nil
+}
+
+func (s *reconcilingCredStore) Delete(alias string, kind CredKind) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.items[alias], kind)
+	return nil
+}
+
+func (s *reconcilingCredStore) DeleteAll(alias string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.items, alias)
+	return nil
+}
+
+func (s *reconcilingCredStore) Has(alias string, kind CredKind) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.items[alias][kind]
+	return ok
+}
+
+func (s *reconcilingCredStore) ReconcileHosts(hosts []HostEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := append([]HostEntry(nil), hosts...)
+	s.reconciled = append(s.reconciled, cp)
+	for _, h := range hosts {
+		if h.Alias == "prod" {
+			if s.items == nil {
+				s.items = make(map[string]map[CredKind]string)
+			}
+			if s.items[h.Alias] == nil {
+				s.items[h.Alias] = make(map[CredKind]string)
+			}
+			s.items[h.Alias][CredPassword] = "migrated"
+		}
+	}
+}
+
+func TestManagerRefreshHostsReconcilesCredsBeforeEmit(t *testing.T) {
+	loader := &fakeLoader{
+		hosts: []HostEntry{
+			{Alias: "prod", HostName: "10.0.0.5", User: "root", Port: 22, Source: "managed"},
+		},
+	}
+	creds := &reconcilingCredStore{}
+	mgr := NewManager(loader, &fakeBackend{}, creds, nil)
+
+	var gotSnapshots [][]HostView
+	unsub := mgr.Subscribe(func(views []HostView) {
+		gotSnapshots = append(gotSnapshots, views)
+	})
+	defer unsub()
+
+	if err := mgr.RefreshHosts(); err != nil {
+		t.Fatalf("RefreshHosts: %v", err)
+	}
+	if len(creds.reconciled) != 1 || len(creds.reconciled[0]) != 1 || creds.reconciled[0][0].Alias != "prod" {
+		t.Fatalf("expected ReconcileHosts called with prod, got %+v", creds.reconciled)
+	}
+	if len(gotSnapshots) != 1 || len(gotSnapshots[0]) != 1 || !gotSnapshots[0][0].HasSavedPass {
+		t.Fatalf("expected emitted snapshot to see migrated HasSavedPass=true before emit, got %+v", gotSnapshots)
+	}
+}
