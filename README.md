@@ -24,13 +24,7 @@
 
 ## 演示视频
 
-<p align="center">
-  <a href="docs/ressh-ai-agent-promo.mp4">
-    <img src="docs/ressh-promo-cover.jpg" alt="ReSSH 常连宣传演示视频（1080p · 62s）" width="860" />
-  </a>
-  <br />
-  <sub>点击封面观看完整演示（1080p · 30fps · 62s · 1.9 MB）· <a href="docs/ressh-ai-agent-promo.mp4">打开 MP4 视频</a></sub>
-</p>
+https://github.com/user-attachments/assets/353eff52-a624-4526-b635-851ac0afa66c
 
 ---
 
