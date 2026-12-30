@@ -1161,21 +1161,25 @@ func TestRealShellExecMatrixAndScriptStreaming(t *testing.T) {
 	})
 
 	t.Run("script_python3_streaming", func(t *testing.T) {
-		pyPath, err := exec.LookPath("python3")
-		if err != nil || exec.Command(pyPath, "--version").Run() != nil {
+		shPath, err := exec.LookPath("sh")
+		if err != nil {
+			t.Skip("POSIX sh not installed")
+		}
+		if exec.Command(shPath, "-c", "python3 --version").Run() != nil {
 			t.Skip("working python3 not installed")
 		}
-		var out bytes.Buffer
-		script := "import sys\nprint('|'.join(sys.argv[1:]))\nprint(sys.stdin.isatty())\n"
+		var out, errBuf bytes.Buffer
+		script := "import sys\nif hasattr(sys.stdout, 'reconfigure'):\n    sys.stdout.reconfigure(encoding='utf-8', newline='\\n')\nprint('|'.join(sys.argv[1:]))\nprint(sys.stdin.isatty())\n"
 		code, err := client.Exec(ctx, ipc.ExecRequest{
 			Host:       "shbox",
-			Command:    "python3 - '你好' 'two words'",
+			Command:    "PYTHONUTF8=1 PYTHONIOENCODING=utf-8 python3 - '你好' 'two words'",
 			RawCommand: true,
 			Stdin:      strings.NewReader(script),
 			Stdout:     &out,
+			Stderr:     &errBuf,
 		})
 		if err != nil || code != 0 || out.String() != "你好|two words\nFalse\n" {
-			t.Fatalf("script python3 failed: code=%d err=%v out=%q", code, err, out.String())
+			t.Fatalf("script python3 failed: code=%d err=%v out=%q stderr=%q", code, err, out.String(), errBuf.String())
 		}
 	})
 

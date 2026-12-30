@@ -521,10 +521,12 @@ func TestMyGoStoreDiscoveryLegacyServiceMigrationAndWriteFailureSafety(t *testin
 	_ = legacyTitle.Set("other-box:totp_secret", []byte("JBSWY3DPEHPK3PXP"))
 
 	// Case 1: write fails during legacy migration -> must NOT lose legacy entry or mark service migrated.
+	// Disable the Windows DPAPI default fallback vault so the simulated primary write failure is observed directly.
 	primary.failSet = true
 	storeFail := NewMyGoStore(
 		WithIndexPath(idxPath),
 		WithBackend(primary),
+		WithFallbackVault(nil),
 		WithLegacyBackends(map[string]SecretBackend{
 			"ssh-continue": legacy,
 			"SSH Continue": legacyTitle,
@@ -545,6 +547,7 @@ func TestMyGoStoreDiscoveryLegacyServiceMigrationAndWriteFailureSafety(t *testin
 	storeOK := NewMyGoStore(
 		WithIndexPath(idxPath),
 		WithBackend(primary),
+		WithFallbackVault(nil),
 		WithLegacyBackends(map[string]SecretBackend{
 			"ssh-continue": legacy,
 			"SSH Continue": legacyTitle,

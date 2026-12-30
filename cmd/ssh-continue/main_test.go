@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,21 @@ import (
 	"ssh-continue/internal/updater"
 	"ssh-continue/skills"
 )
+
+func testGomuxEndpoint(t *testing.T, prefix string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\ssh-continue-%s-%d-%d`, prefix, os.Getpid(), time.Now().UnixNano())
+	}
+	// Use a short socket path under /tmp to stay well below macOS 104-byte Unix socket limit.
+	shortSockDir, err := os.MkdirTemp("/tmp", "sc-"+prefix+"-")
+	if err != nil {
+		shortSockDir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(shortSockDir) })
+	}
+	return filepath.Join(shortSockDir, "mux.sock")
+}
 
 func TestSelectBackendKind(t *testing.T) {
 	cases := []struct {
@@ -181,14 +198,7 @@ func TestSetupRuntimeOpenSSHAndGomux(t *testing.T) {
 	}
 
 	// 2. Gomux runtime wiring + live IPC ping & PS7 shim install
-	// Use a short socket path under /tmp to stay well below macOS 104-byte Unix socket limit.
-	shortSockDir, err := os.MkdirTemp("/tmp", "sc-main-")
-	if err != nil {
-		shortSockDir = tmp
-	} else {
-		defer os.RemoveAll(shortSockDir)
-	}
-	ep := filepath.Join(shortSockDir, "mux.sock")
+	ep := testGomuxEndpoint(t, "main")
 	isolatedHome := filepath.Join(tmp, "winhome")
 	isolatedExec := filepath.Join(tmp, "winapp")
 	isolatedBin := filepath.Join(isolatedExec, "bin")
@@ -480,13 +490,7 @@ func TestSetupRuntimeImportWiringAllPlatforms(t *testing.T) {
 				},
 			}
 			if tc.backendEnv == "gomux" {
-				shortSockDir, err := os.MkdirTemp("/tmp", "sc-imp-")
-				if err != nil {
-					shortSockDir = tmp
-				} else {
-					defer os.RemoveAll(shortSockDir)
-				}
-				opts.endpoint = filepath.Join(shortSockDir, "mux.sock")
+				opts.endpoint = testGomuxEndpoint(t, "imp")
 			}
 
 			rt, err := setupRuntime(opts)
